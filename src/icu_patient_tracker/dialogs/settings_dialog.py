@@ -51,6 +51,9 @@ class SettingsDialog(QDialog):
         self.storage.setWordWrap(True)
         self.soap_daytime_resident = QLineEdit()
         self.soap_daytime_resident.setPlaceholderText("Daytime primary ICU resident")
+        self.er_signature = QLineEdit()
+        self.er_signature.setPlaceholderText("e.g. Jane Smith, D.V.M.")
+        self.er_signature.setToolTip("Signs new ER admission and progress notes")
         self.minimize_after_copy = QCheckBox("Minimize after a successful SOAP copy")
         self.auto_popup_when_small = QCheckBox(
             "Switch to the patient popup when the window is made small"
@@ -65,6 +68,7 @@ class SettingsDialog(QDialog):
         form.addRow("Save after typing pauses", self.autosave_delay)
         form.addRow("Backup retention", self.retention)
         form.addRow("SOAP daytime resident", self.soap_daytime_resident)
+        form.addRow("ER note signature", self.er_signature)
         form.addRow("EMR handoff", self.minimize_after_copy)
         form.addRow("Small window", self.auto_popup_when_small)
         form.addRow("Result capture", self.minimize_for_capture)
@@ -94,6 +98,7 @@ class SettingsDialog(QDialog):
         self.autosave_delay.setValue(config.autosave_debounce_seconds)
         self.retention.setValue(config.backup_retention_count)
         self.soap_daytime_resident.setText(config.soap_daytime_resident)
+        self.er_signature.setText(config.er_signature)
         self.minimize_after_copy.setChecked(config.minimize_after_copy)
         preferences = config.user_preferences
         self.auto_popup_when_small.setChecked(
@@ -124,6 +129,7 @@ class SettingsDialog(QDialog):
             autosave_debounce_seconds=self.autosave_delay.value(),
             backup_retention_count=self.retention.value(),
             soap_daytime_resident=self.soap_daytime_resident.text(),
+            er_signature=self.er_signature.text(),
             minimize_after_copy=self.minimize_after_copy.isChecked(),
         )
         if updated is not None:

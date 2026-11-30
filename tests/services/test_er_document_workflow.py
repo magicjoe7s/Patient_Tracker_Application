@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from icu_patient_tracker.domain.enums import CareMode, SOAPDocumentType, TaskCategory
 from icu_patient_tracker.persistence.database import DatabaseManager
+from icu_patient_tracker.services.er_document_mapping import ERDocumentMapper
 from icu_patient_tracker.services.hospital_day_service import HospitalDayService
 from icu_patient_tracker.services.patient_service import PatientService
 from icu_patient_tracker.services.problem_service import ProblemService
@@ -13,12 +14,13 @@ from icu_patient_tracker.services.task_service import TaskService
 START = datetime(2026, 10, 1, 8, tzinfo=UTC)
 
 
-def test_er_templates_use_selected_day_patient_ordinal_and_fixed_signatures(
+def test_er_templates_use_selected_day_patient_ordinal_and_configured_signature(
     database_manager: DatabaseManager,
 ) -> None:
     factory = database_manager.unit_of_work
     patients = PatientService(factory, now=lambda: START)
-    soap = SOAPService(factory)
+    signature = ["Dr. Example, D.V.M."]
+    soap = SOAPService(factory, er_mapper=ERDocumentMapper(signature=lambda: signature[0]))
     patient = patients.create(name="Bella", species="Canine", care_mode=CareMode.ER)
     day = patient.hospital_days[0]
 
@@ -41,11 +43,17 @@ def test_er_templates_use_selected_day_patient_ordinal_and_fixed_signatures(
         "#INPUT#[- /Discharge for monitoring at home /Hospitalization with transfer "
         "to #INPUT# /Euthanasia]"
     ) in apso.markdown_text
-    assert apso.markdown_text.endswith("Joseph Evans, D.V.M.")
+    assert apso.markdown_text.endswith("Dr. Example, D.V.M.")
     assert progress.markdown_text.startswith(
         "## ECC Inpatient Progress Note Day 1 Hospitalization - 10/01/2026"
     )
-    assert progress.markdown_text.endswith("Joseph Evans, D.V.M. 10/01/2026")
+    assert progress.markdown_text.endswith("Dr. Example, D.V.M. 10/01/2026")
+    # A blank signature leaves a fill-in field rather than anyone's name.
+    signature[0] = "  "
+    blank = soap.create(
+        patient.id, day.id, author="Dr. Other", document_type=SOAPDocumentType.PROGRESS
+    )
+    assert blank.markdown_text.endswith("#INPUT# 10/01/2026")
 
 
 def test_er_progress_reverse_maps_problems_and_diagnostics(

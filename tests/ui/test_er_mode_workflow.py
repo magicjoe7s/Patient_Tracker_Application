@@ -166,3 +166,20 @@ def test_cancelled_choice_leaves_placeholder_unchanged(monkeypatch) -> None:
     assert editor.toPlainText() == original
     editor.deleteLater()
     application.processEvents()
+
+
+def test_er_notes_are_signed_with_the_settings_signature(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    try:
+        assert runtime.controller.update_settings(er_signature="Dr. Example, D.V.M.") is not None
+        patient = runtime.controller.services.patients.create(
+            name="Bella", species="Canine", care_mode=CareMode.ER
+        )
+        day = patient.hospital_days[0]
+        note = runtime.controller.services.soap.create(
+            patient.id, day.id, author="Dr. Example", document_type=SOAPDocumentType.ADMISSION
+        )
+        assert note.markdown_text.endswith("Dr. Example, D.V.M.")
+        assert "Joseph Evans" not in note.markdown_text
+    finally:
+        runtime.shutdown()

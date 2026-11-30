@@ -25,6 +25,7 @@ from icu_patient_tracker.services.clinical_sync_service import ClinicalSyncServi
 from icu_patient_tracker.services.clipboard_service import ClipboardService
 from icu_patient_tracker.services.common import UnitOfWorkFactory
 from icu_patient_tracker.services.diagnostic_result_service import DiagnosticResultService
+from icu_patient_tracker.services.er_document_mapping import ERDocumentMapper
 from icu_patient_tracker.services.events import InProcessEventDispatcher
 from icu_patient_tracker.services.exceptions import ApplicationServiceError
 from icu_patient_tracker.services.general_task_service import GeneralTaskService
@@ -161,6 +162,14 @@ def create_runtime(
         # canonical database autosave waits for a longer typing pause.
         debounce_seconds=min(config.autosave_debounce_seconds, 2.0),
     )
+    def er_signature() -> str:
+        # A settings read problem must not block note creation; the note then
+        # shows a fill-in field instead of a name.
+        try:
+            return config_manager.load().er_signature
+        except (ValueError, RuntimeError):
+            return ""
+
     services = ServiceBundle(
         patients=PatientService(unit_of_work, dispatcher),
         days=HospitalDayService(unit_of_work, dispatcher),
@@ -168,7 +177,11 @@ def create_runtime(
         tasks=TaskService(unit_of_work, dispatcher),
         diagnostic_results=DiagnosticResultService(unit_of_work, dispatcher),
         instrumentation=InstrumentationService(unit_of_work, dispatcher),
-        soap=SOAPService(unit_of_work, dispatcher),
+        soap=SOAPService(
+            unit_of_work,
+            dispatcher,
+            er_mapper=ERDocumentMapper(signature=er_signature),
+        ),
         sandbox=SandboxService(unit_of_work, dispatcher),
         search=SearchService(unit_of_work, dispatcher),
         settings=SettingsService(config_manager, dispatcher),

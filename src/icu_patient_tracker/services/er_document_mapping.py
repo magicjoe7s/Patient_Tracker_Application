@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 
@@ -36,6 +37,13 @@ class ParsedERDocument:
 
 class ERDocumentMapper:
     """Render and conservatively parse the two ER document types."""
+
+    def __init__(self, signature: Callable[[], str] | None = None) -> None:
+        # Read at render time so a Settings change applies to the next new note.
+        self._signature = signature or (lambda: "")
+
+    def _signed_by(self) -> str:
+        return " ".join(self._signature().split()) or INPUT_TOKEN
 
     def render(self, document_type: SOAPDocumentType, context: ERRenderContext) -> str:
         if document_type is SOAPDocumentType.ADMISSION:
@@ -153,7 +161,7 @@ class ERDocumentMapper:
                 "",
                 "---",
                 "",
-                "Joseph Evans, D.V.M.",
+                self._signed_by(),
             )
         )
 
@@ -210,7 +218,7 @@ class ERDocumentMapper:
                 "- [ ] Finances ",
                 "",
                 " ---",
-                f"Joseph Evans, D.V.M. {rendered_date}",
+                f"{self._signed_by()} {rendered_date}",
             )
         )
 
