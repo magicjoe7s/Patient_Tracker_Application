@@ -62,11 +62,12 @@ class StableListModel(QAbstractListModel):
             return f"{row.primary} {row.secondary} {row.tooltip}".strip()
         if role == Qt.ItemDataRole.DecorationRole and row.decoration:
             return QColor(row.decoration)
+        if role == Qt.ItemDataRole.ToolTipRole and sys.platform == "darwin":
+            # The narrow Mac sidebar elides long rows, so hover shows the full text first.
+            full = row.primary if not row.secondary else f"{row.primary}\n{row.secondary}"
+            return f"{full}\n{row.tooltip}" if row.tooltip else full
         if role == Qt.ItemDataRole.ToolTipRole and row.tooltip:
             return row.tooltip
-        if role == Qt.ItemDataRole.ToolTipRole and sys.platform == "darwin":
-            # macOS elides long list rows, so show the full text on hover.
-            return row.primary if not row.secondary else f"{row.primary}\n{row.secondary}"
         if role == Qt.ItemDataRole.CheckStateRole and row.checked is not None:
             return Qt.CheckState.Checked if row.checked else Qt.CheckState.Unchecked
         return None

@@ -24,7 +24,8 @@ class DeviceEntry:
     size: str
     side: str
     location: str
-    placed_on: date
+    # None means the placement date is unknown (allowed only when details are optional).
+    placed_on: date | None
 
 
 def parse_placed_date(text: str, today: date) -> date:
@@ -54,12 +55,16 @@ class DeviceEntryDialog(QDialog):
         ask_side: bool,
         ask_location: bool,
         location_hint: str = "",
+        details_optional: bool = False,
         parent: QWidget | None = None,
         today: date | None = None,
     ) -> None:
         super().__init__(parent)
         self._today = today or date.today()
         self._ask_location = ask_location
+        # On Mac, Enter may skip any detail: blank location is allowed and a blank
+        # date records an unknown placement date instead of assuming today.
+        self._details_optional = details_optional
         self.setWindowTitle(f"Add {label}")
         form = QFormLayout()
         self.size_input = QLineEdit()
@@ -76,9 +81,13 @@ class DeviceEntryDialog(QDialog):
         side_row.addStretch(1)
         self.location_input = QLineEdit(location_hint)
         self.location_input.setAccessibleName("Device location")
-        self.placed_input = QLineEdit(self._today.strftime("%m-%d"))
+        self.placed_input = QLineEdit("" if details_optional else self._today.strftime("%m-%d"))
         self.placed_input.setAccessibleName("Date placed (MM-DD)")
-        self.placed_input.setToolTip("MM-DD; leave blank for today")
+        if details_optional:
+            self.placed_input.setPlaceholderText("Unknown")
+            self.placed_input.setToolTip("MM-DD; leave blank if the placement date is unknown")
+        else:
+            self.placed_input.setToolTip("MM-DD; leave blank for today")
         if ask_size:
             form.addRow("Size:", self.size_input)
         if ask_side:
@@ -109,11 +118,19 @@ class DeviceEntryDialog(QDialog):
         first.setFocus()
 
     def _submit(self) -> None:
-        if self._ask_location and not self.location_input.text().strip():
+        if (
+            self._ask_location
+            and not self._details_optional
+            and not self.location_input.text().strip()
+        ):
             self._show_error("Enter a location.")
             return
+        placed_on: date | None
         try:
-            placed_on = parse_placed_date(self.placed_input.text(), self._today)
+            if self._details_optional and not self.placed_input.text().strip():
+                placed_on = None
+            else:
+                placed_on = parse_placed_date(self.placed_input.text(), self._today)
         except ValueError as error:
             self._show_error(str(error))
             return

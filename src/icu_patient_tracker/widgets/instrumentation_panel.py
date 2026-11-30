@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime, time
 from uuid import UUID
@@ -187,7 +188,11 @@ class InstrumentationPanel(QWidget):
         elif choice.ask_for_location:
             location = entry.location
         local_zone = datetime.now().astimezone().tzinfo
-        placed_at = datetime.combine(entry.placed_on, time(hour=8), tzinfo=local_zone)
+        placed_at = (
+            datetime.combine(entry.placed_on, time(hour=8), tzinfo=local_zone)
+            if entry.placed_on is not None
+            else None
+        )
         if self._controller.add_device(
             choice.device_type, location.strip(), placed_at, size=entry.size or None
         ) is None:
@@ -204,6 +209,7 @@ class InstrumentationPanel(QWidget):
             ask_side=ask_side,
             ask_location=choice.ask_for_location and not ask_side,
             location_hint=choice.location_hint,
+            details_optional=sys.platform == "darwin",
             parent=self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:

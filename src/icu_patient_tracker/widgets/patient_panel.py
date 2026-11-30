@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from uuid import UUID
 
 from PySide6.QtCore import QModelIndex, QPoint, Qt, Signal
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -18,6 +20,9 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QScrollBar,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -221,9 +226,10 @@ class PatientPanel(QWidget):
 
         self.patient_menu = self._create_patient_menu()
 
-        self.patient_page = QWidget()
-        patient_layout = QVBoxLayout(self.patient_page)
-        patient_layout.setContentsMargins(0, 0, 0, 0)
+        # Mac windows are often narrow: let each sidebar page scroll vertically instead of
+        # forcing the splitter wider.
+        compact = sys.platform == "darwin"
+        self.patient_page, patient_layout = self._sidebar_page(scrolling=compact)
         patient_layout.addWidget(actions_group)
         patient_layout.addWidget(self.filters_group)
         patient_layout.addWidget(status_group)
@@ -233,9 +239,7 @@ class PatientPanel(QWidget):
 
         self.sidebar_tasks = TaskPanel(controller)
         self.open_task_board_button = QPushButton("Open Task Board")
-        self.task_page = QWidget()
-        task_layout = QVBoxLayout(self.task_page)
-        task_layout.setContentsMargins(0, 0, 0, 0)
+        self.task_page, task_layout = self._sidebar_page(scrolling=compact)
         task_layout.addWidget(self.sidebar_tasks, 1)
         task_layout.addWidget(self.open_task_board_button)
         self.sidebar_stack = QStackedWidget()
@@ -279,8 +283,88 @@ class PatientPanel(QWidget):
         self.purge_button.clicked.connect(self._confirm_purge)
         self.move_up_button.clicked.connect(lambda: self._move(-1))
         self.move_down_button.clicked.connect(lambda: self._move(1))
+        if compact:
+            self._apply_compact_layout(actions, mode_row, disposition_grid)
         self._toggle_bins(False)
         self.refresh()
+
+    @staticmethod
+    def _sidebar_page(*, scrolling: bool) -> tuple[QWidget, QVBoxLayout]:
+        """Return a sidebar page and the layout its contents go into."""
+        page = QWidget()
+        if not scrolling:
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+            return page, layout
+        contents = QWidget()
+        layout = QVBoxLayout(contents)
+        layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(contents)
+        wrapper = QVBoxLayout(page)
+        wrapper.setContentsMargins(0, 0, 0, 0)
+        wrapper.addWidget(scroll)
+        return page, layout
+
+    def _apply_compact_layout(
+        self, actions: QGridLayout, mode_row: QHBoxLayout, disposition_grid: QGridLayout
+    ) -> None:
+        """Let the Mac sidebar shrink to about 150 px without clipping its controls."""
+        self.setMinimumWidth(150)
+        actions.setContentsMargins(4, 4, 4, 4)
+        actions.setSpacing(2)
+        for button, text in (
+            (self.new_button, "New"),
+            (self.new_day_button, "Day"),
+            (self.return_patient_button, "Readmit…"),
+            (self.bulk_add_button, "Bulk add…"),
+        ):
+            # Keep the full wording for hover and VoiceOver.
+            button.setToolTip(button.toolTip() or button.text())
+            button.setAccessibleName(button.accessibleName() or button.text())
+            button.setText(text)
+        # The four disposition buttons move into one menu that already offers them.
+        for button in (self.home_button, self.imc_button, self.active_button, self.death_button):
+            disposition_grid.removeWidget(button)
+            button.hide()
+        disposition_grid.removeWidget(self.menu_button)
+        self.patient_actions_button = QPushButton("Actions")
+        self.patient_actions_button.setAccessibleName("Selected patient actions and disposition")
+        self.patient_actions_button.setToolTip("Disposition, care mode, copy, and edit actions")
+        # Open the menu on click rather than attaching it, so no arrow clips the label.
+        self.patient_actions_button.clicked.connect(
+            lambda: self.patient_menu.popup(
+                self.patient_actions_button.mapToGlobal(
+                    self.patient_actions_button.rect().bottomLeft()
+                )
+            )
+        )
+        disposition_grid.addWidget(self.patient_actions_button, 0, 0)
+        disposition_grid.addWidget(self.menu_button, 0, 1)
+        mode_row.setSpacing(2)
+        self.collapse_button.setFixedWidth(24)
+        self.rounds_button.setMinimumWidth(56)
+        for label in (self.census_status, self.selected_status, self.empty_label):
+            label.setWordWrap(True)
+        self.list_view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.list_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        for child in self.findChildren(QWidget):
+            if child in (self.collapse_button, self.rounds_button) or isinstance(
+                child, QScrollBar
+            ):
+                continue
+            child.setMinimumWidth(0)
+            child.setSizePolicy(QSizePolicy.Policy.Ignored, child.sizePolicy().verticalPolicy())
+        task_controls = self.sidebar_tasks.layout()
+        if task_controls is not None:
+            for index in range(task_controls.count()):
+                item = task_controls.itemAt(index)
+                child_layout = item.layout() if item is not None else None
+                if isinstance(child_layout, QHBoxLayout):
+                    child_layout.setDirection(QBoxLayout.Direction.TopToBottom)
 
     def show_patients_mode(self) -> None:
         self.sidebar_stack.setCurrentWidget(self.patient_page)
