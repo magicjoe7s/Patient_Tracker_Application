@@ -5,6 +5,7 @@ from pathlib import Path
 
 from icu_patient_tracker.app.bootstrap import create_runtime
 from icu_patient_tracker.app.config import AppConfig, ConfigManager
+from tests.ui.wait import wait_for
 
 
 def test_complete_ui_workflow_survives_restart(tmp_path: Path) -> None:
@@ -35,15 +36,19 @@ def test_complete_ui_workflow_survives_restart(tmp_path: Path) -> None:
         assert soap.save()
         soap.markdown.setPlainText(
             re.sub(
-                r"(?m)^\*\*One Liner:\*\*.*$",
-                "**One Liner:** Rested overnight",
+                r"(?m)^\*\*One-Liner:\*\*.*$",
+                "**One-Liner:** Rested overnight",
                 soap.markdown.toPlainText(),
             )
         )
         assert soap.save()
-        window.patient_panel.search.setText("Bella")
+        window._show_patient_search()
+        search = window._patient_search_dialog
+        assert search is not None
+        search.search.setText("Bella")
+        assert wait_for(lambda: search.model.rowCount() == 1)
         runtime.application.processEvents()
-        assert window.patient_panel.model.rowCount() == 1
+        assert search.model.rowCount() == 1
     finally:
         assert runtime.shutdown()
 
@@ -51,11 +56,14 @@ def test_complete_ui_workflow_survives_restart(tmp_path: Path) -> None:
     try:
         window = relaunched.window
         window.show()
-        window.patient_panel.search.setText("Bella")
+        window._show_patient_search()
+        search = window._patient_search_dialog
+        assert search is not None
+        search.search.setText("Bella")
+        assert wait_for(lambda: search.model.rowCount() == 1)
         relaunched.application.processEvents()
-        assert window.patient_panel.model.rowCount() == 1
-        index = window.patient_panel.model.index(0, 0)
-        window.patient_panel.list_view.clicked.emit(index)
+        assert search.model.rowCount() == 1
+        search._activate()
         relaunched.application.processEvents()
         selected = relaunched.controller.selected_patient()
         assert selected is not None
@@ -69,7 +77,7 @@ def test_complete_ui_workflow_survives_restart(tmp_path: Path) -> None:
         ]
         assert task_model.rowCount() == 2, task_rows
         assert window.workspace.instrumentation.editor.toPlainText() == "PIV — left cephalic"
-        assert "**One Liner:** Rested overnight" in window.workspace.soap.markdown.toPlainText()
+        assert "**One-Liner:** Rested overnight" in window.workspace.soap.markdown.toPlainText()
         assert (
             window.workspace.charting.diagnostics.toPlainText()
             == "- [ ] Comfortable after surgery"

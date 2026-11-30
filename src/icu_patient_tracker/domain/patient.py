@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from icu_patient_tracker.domain.enums import (
     Acuity,
     AdmissionStatus,
+    CareMode,
     CodeStatus,
     ReproductiveStatus,
     Sex,
@@ -28,6 +29,7 @@ from icu_patient_tracker.domain.validation import (
 
 if TYPE_CHECKING:
     from icu_patient_tracker.domain.hospital_day import HospitalDay
+    from icu_patient_tracker.domain.rounds import RoundPatientReview
 
 
 @dataclass(slots=True)
@@ -45,14 +47,16 @@ class Patient:
     estimated_age_years: float | None = None
     body_weight_kg: float | None = None
     one_line_summary: str = ""
-    code_status: CodeStatus = CodeStatus.FULL_CODE
+    code_status: CodeStatus = CodeStatus.UNKNOWN
     blood_type: str | None = None
     acuity: Acuity = Acuity.UNKNOWN
+    care_mode: CareMode = CareMode.ICU
     admission_status: AdmissionStatus = AdmissionStatus.ADMITTED
     active_order: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     _hospital_days: list[HospitalDay] = field(default_factory=list, repr=False)
+    _round_reviews: list[RoundPatientReview] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, UUID):
@@ -70,6 +74,7 @@ class Patient:
         )
         self.code_status = require_enum(self.code_status, CodeStatus, "code_status")
         self.acuity = require_enum(self.acuity, Acuity, "acuity")
+        self.care_mode = require_enum(self.care_mode, CareMode, "care_mode")
         if self.blood_type is not None:
             self.blood_type = require_text(self.blood_type, "blood_type")
         if self.active_order < 0:
@@ -94,6 +99,18 @@ class Patient:
                 key=lambda day: (day.calendar_date, day.start_at, str(day.id)),
             )
         )
+
+    @property
+    def round_reviews(self) -> tuple[RoundPatientReview, ...]:
+        return tuple(sorted(self._round_reviews, key=lambda item: (item.position, item.segment)))
+
+    def add_round_review(self, review: RoundPatientReview) -> None:
+        if review.patient_id != self.id:
+            raise RelationshipError("Round review belongs to another patient.")
+        if any(item.id == review.id for item in self._round_reviews):
+            raise DuplicateEntityError("Round review is already attached.")
+        self._round_reviews.append(review)
+        self._touch()
 
     def add_hospital_day(self, hospital_day: HospitalDay) -> None:
         """Attach a uniquely numbered hospital day owned by this patient."""
@@ -217,6 +234,11 @@ class Patient:
         self.code_status = normalized_code_status
         self.blood_type = normalized_blood_type
         self.acuity = normalized_acuity
+        self._touch()
+
+    def change_care_mode(self, care_mode: CareMode) -> None:
+        """Change the visible workflow without converting stored documents."""
+        self.care_mode = require_enum(care_mode, CareMode, "care_mode")
         self._touch()
 
     def set_active_order(self, active_order: int) -> None:

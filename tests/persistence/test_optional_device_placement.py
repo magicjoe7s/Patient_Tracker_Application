@@ -21,7 +21,7 @@ def test_unknown_placement_roundtrips_restart_backup_and_sync(database_manager, 
     with database_manager.unit_of_work() as unit:
         unit.patients.add(patient)
         outgoing = unit.clinical_sync.prepare()[0]
-    assert outgoing.payload["schema_version"] == 4
+    assert outgoing.payload["schema_version"] == 5
     remote = decode_patient(outgoing.payload, patient.id)
     assert remote.hospital_days[0].instrumentation.active_devices[0].placed_at is None
     backup_manager = BackupManager(database_manager.database_path, tmp_path / "backups")
@@ -53,14 +53,12 @@ def test_existing_format_remains_readable():
 def test_device_migration_preserves_records_and_refuses_lossy_downgrade(tmp_path):
     path = tmp_path / "migration.sqlite3"
     migration = MigrationManager(path)
-    migration.upgrade("0014_clinical_sync")
-    # Build the representative graph using the old, non-null placement schema.
+    migration.upgrade()
     database = DatabaseManager(path)
     patient = make_representative_patient()
     with database.unit_of_work() as unit:
         unit.patients.add(patient)
     database.dispose()
-    migration.upgrade()
     engine = create_engine(f"sqlite:///{path.as_posix()}")
     with engine.begin() as connection:
         columns = {column["name"]: column for column in inspect(connection).get_columns("devices")}
@@ -76,3 +74,36 @@ def test_device_migration_preserves_records_and_refuses_lossy_downgrade(tmp_path
     engine.dispose()
     migration.downgrade("0014_clinical_sync")
     assert migration.current_revision() == "0014_clinical_sync"
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    with engine.begin() as connection:
+        columns = {c["name"]: c for c in inspect(connection).get_columns("devices")}
+        assert not columns["placed_at"]["nullable"]
+        assert connection.scalar(text("SELECT count(*) FROM devices")) == 2
+    engine.dispose()
+
+
+def test_released_v015_database_upgrades_through_the_merge(tmp_path):
+    """A colleague's v0.1.5 database (0015_optional_device_placement) reaches the new head."""
+    path = tmp_path / "v015.sqlite3"
+    migration = MigrationManager(path)
+    migration.upgrade("0015_optional_device_placement")
+    assert migration.current_revision() == "0015_optional_device_placement"
+    migration.upgrade()
+    assert migration.current_revision() == "0020_merge_device_placement"
+    engine = create_engine(f"sqlite:///{path.as_posix()}")
+    with engine.begin() as connection:
+        assert "care_mode" in {c["name"] for c in inspect(connection).get_columns("patients")}
+        devices = {c["name"]: c for c in inspect(connection).get_columns("devices")}
+        assert devices["placed_at"]["nullable"]
+    engine.dispose()
+
+
+def test_two_recorded_heads_are_accepted_and_rejoined(tmp_path):
+    path = tmp_path / "heads.sqlite3"
+    migration = MigrationManager(path)
+    migration.upgrade()
+    migration.downgrade("0017_care_modes")
+    assert migration.current_revisions() == ("0015_optional_device_placement", "0017_care_modes")
+    migration.ensure_supported_schema()
+    migration.upgrade()
+    assert migration.current_revision() == "0020_merge_device_placement"

@@ -4,15 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from uuid import UUID
 
-from icu_patient_tracker.domain.enums import Acuity, AdmissionStatus, TaskCategory, TaskStatus
+from icu_patient_tracker.domain.enums import (
+    Acuity,
+    AdmissionStatus,
+    CareMode,
+    SOAPDocumentType,
+    TaskCategory,
+    TaskStatus,
+)
 from icu_patient_tracker.domain.patient import Patient
+from icu_patient_tracker.domain.problem_review import pending_review_count
 from icu_patient_tracker.domain.task import Task
+from icu_patient_tracker.persistence.sqlalchemy_patient_repository import PatientOverview
 from icu_patient_tracker.services.common import ServiceBase, UnitOfWorkFactory
 from icu_patient_tracker.services.events import EventPublisher
+from icu_patient_tracker.services.search_matching import MatchEvidence, match_patient
+from icu_patient_tracker.services.search_query import parse_search_query
 
 
 class SearchSort(StrEnum):
@@ -22,6 +33,7 @@ class SearchSort(StrEnum):
     NAME = "name"
     ACUITY = "acuity"
     STATUS = "status"
+    TRIAGE = "triage"
 
 
 class SearchView(StrEnum):
@@ -43,6 +55,9 @@ class SearchFilters:
     missing_today: bool = False
     has_open_tasks: bool = False
     pending_diagnostic: bool = False
+    problems_only: bool = False
+    care_mode: CareMode | None = None
+    medical_synonyms: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +69,95 @@ class SearchResult:
     status: AdmissionStatus
     acuity: Acuity
     summary: str
+    soap_uploaded: bool
+    pending_problem_reviews: int = 0
+    care_mode: CareMode = CareMode.ICU
+    match_rank: int = 0
+    problem_preview: str = ""
+    problem_day: str = ""
+    match_evidence: tuple[MatchEvidence, ...] = ()
+    open_todos: int = 0
+    pending_diagnostics: int = 0
+    overdue_tasks: int = 0
+    arrived_at: datetime | None = None
+
+    @property
+    def id(self) -> UUID:
+        """Retain the patient identity name used by census consumers."""
+        return self.patient_id
+
+    @property
+    def admission_status(self) -> AdmissionStatus:
+        """Retain the patient-facing status name used by census consumers."""
+        return self.status
+
+
+ACUITY_RANK = {
+    Acuity.CRITICAL: 0,
+    Acuity.UNSTABLE: 1,
+    Acuity.WATCHER: 2,
+    Acuity.STABLE: 3,
+    Acuity.UNKNOWN: 4,
+}
+# Patients without an arrival time sort after everyone who has one.
+_LATEST_ARRIVAL = datetime.max.replace(tzinfo=UTC)
+
+
+def triage_key(acuity: Acuity, arrived_at: datetime | None, name: str, identity: UUID) -> tuple[
+    int, datetime, str, str
+]:
+    """Sickest first, then longest waiting since the latest visit or day started."""
+    return (ACUITY_RANK[acuity], arrived_at or _LATEST_ARRIVAL, name.casefold(), str(identity))
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskCounts:
+    open_todos: int = 0
+    pending_diagnostics: int = 0
+    overdue_tasks: int = 0
+
+
+def latest_day_task_counts(patient: Patient, now: datetime | None = None) -> _TaskCounts:
+    """Count open work on the newest hospital day, matching the census overview query."""
+    if not patient.hospital_days:
+        return _TaskCounts()
+    latest = max(patient.hospital_days, key=lambda day: day.calendar_date)
+    reference = now or datetime.now(UTC)
+    open_tasks = [
+        task
+        for task in latest.tasks
+        if task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}
+    ]
+    return _TaskCounts(
+        open_todos=sum(task.category is TaskCategory.CLINICAL for task in open_tasks),
+        pending_diagnostics=sum(task.category is TaskCategory.DIAGNOSTIC for task in open_tasks),
+        overdue_tasks=sum(
+            task.due_at is not None and task.due_at < reference for task in open_tasks
+        ),
+    )
+
+
+def latest_note_uploaded(patient: Patient) -> bool:
+    """Whether the newest day's note is in the EMR, matching the census overview query."""
+    if not patient.hospital_days:
+        return False
+    latest = max(patient.hospital_days, key=lambda day: day.calendar_date)
+    if patient.care_mode is CareMode.ICU:
+        return latest.emr_uploaded
+    kind = (
+        SOAPDocumentType.ADMISSION
+        if patient.care_mode is CareMode.ER
+        else SOAPDocumentType.PROGRESS
+    )
+    return any(
+        item.document_type is kind and item.emr_uploaded for item in latest.soap_documents
+    )
+
+
+def latest_arrival(patient: Patient) -> datetime | None:
+    if not patient.hospital_days:
+        return None
+    return max(patient.hospital_days, key=lambda day: day.calendar_date).start_at
 
 
 class SearchService(ServiceBase):
@@ -77,23 +181,32 @@ class SearchService(ServiceBase):
         sort: SearchSort = SearchSort.MANUAL,
     ) -> tuple[SearchResult, ...]:
         criteria = filters or SearchFilters()
-        with self._unit_of_work_factory() as unit_of_work:
-            patients = unit_of_work.patients.list()
         normalized = query.strip().casefold()
-        selected = [
-            patient
-            for patient in patients
-            if self._matches_text(patient, normalized) and self._matches_filters(patient, criteria)
-        ]
-        acuity_rank = {
-            Acuity.CRITICAL: 0,
-            Acuity.UNSTABLE: 1,
-            Acuity.WATCHER: 2,
-            Acuity.STABLE: 3,
-            Acuity.UNKNOWN: 4,
-        }
+        terms = parse_search_query(query)
+        if self._can_use_overviews(normalized, criteria):
+            with self._unit_of_work_factory() as unit_of_work:
+                overviews = unit_of_work.patients.list_overviews(status=criteria.status)
+            return self._overview_results(overviews, criteria, sort)
+        with self._unit_of_work_factory() as unit_of_work:
+            patients = unit_of_work.patients.list(status=criteria.status)
+        ranks: dict[UUID, int] = {}
+        evidence: dict[UUID, tuple[MatchEvidence, ...]] = {}
+        selected = []
+        for patient in patients:
+            if not self._matches_filters(patient, criteria):
+                continue
+            match = match_patient(
+                patient, terms, problems_only=criteria.problems_only,
+                synonyms=criteria.medical_synonyms,
+            )
+            if match is not None:
+                ranks[patient.id], evidence[patient.id] = match
+                selected.append(patient)
+        acuity_rank = ACUITY_RANK
         keys = {
-            SearchSort.MANUAL: lambda p: (p.active_order, p.name.casefold(), str(p.id)),
+            SearchSort.MANUAL: lambda p: (
+                ranks[p.id], p.active_order, p.name.casefold(), str(p.id),
+            ),
             SearchSort.NAME: lambda p: (p.name.casefold(), str(p.id)),
             SearchSort.ACUITY: lambda p: (
                 acuity_rank[self._current_acuity(p)],
@@ -105,8 +218,13 @@ class SearchService(ServiceBase):
                 p.name.casefold(),
                 str(p.id),
             ),
+            SearchSort.TRIAGE: lambda p: (
+                ranks[p.id],
+                *triage_key(self._current_acuity(p), latest_arrival(p), p.name, p.id),
+            ),
         }
         selected.sort(key=keys[sort])
+        counts = {p.id: latest_day_task_counts(p) for p in selected}
         return tuple(
             SearchResult(
                 p.id,
@@ -116,85 +234,106 @@ class SearchService(ServiceBase):
                 p.admission_status,
                 self._current_acuity(p),
                 p.one_line_summary,
+                latest_note_uploaded(p),
+                pending_review_count(p),
+                p.care_mode,
+                ranks[p.id],
+                match_evidence=evidence[p.id],
+                open_todos=counts[p.id].open_todos,
+                pending_diagnostics=counts[p.id].pending_diagnostics,
+                overdue_tasks=counts[p.id].overdue_tasks,
+                arrived_at=latest_arrival(p),
             )
             for p in selected
         )
 
-    @classmethod
-    def _matches_text(cls, patient: Patient, query: str) -> bool:
-        if not query:
-            return True
-        values = [
-            patient.mrn or "",
-            patient.species,
-            patient.breed or "",
-            patient.one_line_summary,
-            patient.blood_type or "",
-            patient.code_status.value,
-            patient.admission_status.value,
-            patient.acuity.value,
-        ]
-        for day in patient.hospital_days:
-            values.extend(
-                (
-                    day.calendar_date.isoformat(),
-                    day.label or "",
-                    day.acuity.value,
-                    day.clinical_summary,
-                    day.assessment,
-                    day.treatment_changes,
-                    day.physical_examination,
-                    day.overnight_resident,
-                    day.faculty,
-                    day.sandbox_text,
-                )
-            )
-            for task in day.tasks:
-                values.extend(
-                    (
-                        task.title,
-                        task.description,
-                        task.assigned_to or "",
-                        task.category.value,
-                        task.bucket.value,
-                    )
-                )
-            for problem in day.problem_list.problems:
-                values.extend(
-                    (
-                        problem.title,
-                        problem.description,
-                        problem.assessment,
-                        problem.plan,
-                        problem.notes,
-                    )
-                )
-            for device in day.instrumentation.devices:
-                values.extend(
-                    (
-                        device.device_type.value.replace("_", " "),
-                        device.anatomical_location,
-                        device.size or "",
-                        device.notes,
-                        *device.complications,
-                    )
-                )
-            for document in day.soap_documents:
-                values.extend(
-                    (
-                        document.markdown_text,
-                        document.subjective,
-                        document.objective,
-                        document.assessment,
-                        document.plan,
-                        document.author,
-                    )
-                )
-        return cls._fuzzy_name_match(patient.name, query) or any(
-            query in value.casefold() for value in values
+    @staticmethod
+    def _can_use_overviews(query: str, filters: SearchFilters) -> bool:
+        return (
+            not query
+            and filters.view is SearchView.ALL_ACTIVE
+            and not filters.missing_today
+            and not filters.has_open_tasks
+            and not filters.pending_diagnostic
         )
 
+    @staticmethod
+    def _overview_results(
+        overviews: tuple[PatientOverview, ...],
+        filters: SearchFilters,
+        sort: SearchSort,
+    ) -> tuple[SearchResult, ...]:
+        selected = [
+            item for item in overviews
+            if (filters.acuity is None or item.acuity is filters.acuity)
+            and (filters.care_mode is None or item.care_mode is filters.care_mode)
+        ]
+        acuity_rank = ACUITY_RANK
+        keys = {
+            SearchSort.MANUAL: lambda item: (
+                item.active_order,
+                item.name.casefold(),
+                str(item.id),
+            ),
+            SearchSort.NAME: lambda item: (item.name.casefold(), str(item.id)),
+            SearchSort.ACUITY: lambda item: (
+                acuity_rank[item.acuity],
+                item.name.casefold(),
+                str(item.id),
+            ),
+            SearchSort.STATUS: lambda item: (
+                item.admission_status.value,
+                item.name.casefold(),
+                str(item.id),
+            ),
+            SearchSort.TRIAGE: lambda item: triage_key(
+                item.acuity, item.arrived_at, item.name, item.id
+            ),
+        }
+        selected.sort(key=keys[sort])
+        return tuple(
+            SearchResult(
+                item.id,
+                item.mrn,
+                item.name,
+                item.species,
+                item.admission_status,
+                item.acuity,
+                item.one_line_summary,
+                item.soap_uploaded,
+                item.pending_problem_reviews,
+                item.care_mode,
+                open_todos=item.open_todos,
+                pending_diagnostics=item.pending_diagnostics,
+                overdue_tasks=item.overdue_tasks,
+                arrived_at=item.arrived_at,
+            )
+            for item in selected
+        )
+
+    def preview(self, patient_id: UUID) -> tuple[SearchResult, ...]:
+        """Read one chart for a preview without changing application selection."""
+        with self._unit_of_work_factory() as unit_of_work:
+            patient = unit_of_work.patients.get(patient_id)
+        latest = max(patient.hospital_days, key=lambda day: day.calendar_date, default=None)
+        problems = ""
+        if latest is not None:
+            problems = "\n".join(
+                f"• {problem.title} [{problem.status.value.title()}]"
+                + (f"\n  {problem.description}" if problem.description else "")
+                for problem in latest.problem_list.problems
+            )
+        return (SearchResult(
+            patient.id, patient.mrn, patient.name, patient.species,
+            patient.admission_status, self._current_acuity(patient),
+            patient.one_line_summary, latest_note_uploaded(patient),
+            care_mode=patient.care_mode, problem_preview=problems,
+            problem_day=latest.calendar_date.isoformat() if latest else "",
+        ),)
+
     def _matches_filters(self, patient: Patient, filters: SearchFilters) -> bool:
+        if filters.care_mode is not None and patient.care_mode is not filters.care_mode:
+            return False
         if filters.status is not None and patient.admission_status is not filters.status:
             return False
         acuity = self._current_acuity(patient)
@@ -253,17 +392,3 @@ class SearchService(ServiceBase):
                     newest[task.lineage_id] = task
         return tuple(newest.values())
 
-    @staticmethod
-    def _fuzzy_name_match(name: str, query: str) -> bool:
-        normalized = name.strip().casefold()
-        if query in normalized:
-            return True
-        query_tokens = query.split()
-        name_tokens = normalized.replace("-", " ").split()
-        if len(query_tokens) > 1 and all(
-            any(query_token in name_token for name_token in name_tokens)
-            for query_token in query_tokens
-        ):
-            return True
-        iterator = iter(normalized)
-        return bool(query) and all(character in iterator for character in query)

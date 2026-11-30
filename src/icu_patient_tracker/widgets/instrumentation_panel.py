@@ -2,34 +2,73 @@
 
 from __future__ import annotations
 
-import sys
-from datetime import date, datetime, time
+from dataclasses import dataclass
+from datetime import datetime, time
 from uuid import UUID
 
 from PySide6.QtWidgets import (
     QCheckBox,
+    QDialog,
     QGridLayout,
-    QInputDialog,
     QLabel,
     QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from icu_patient_tracker.dialogs.device_entry_dialog import DeviceEntry, DeviceEntryDialog
 from icu_patient_tracker.domain.device import Device
 from icu_patient_tracker.domain.enums import DeviceStatus, DeviceType
 from icu_patient_tracker.services.instrumentation_service import device_line
 from icu_patient_tracker.ui.controller import PresentationController
+from icu_patient_tracker.ui.reentrancy import non_reentrant
 from icu_patient_tracker.ui.text_refresh import set_plain_text_safely
 
-_DEVICE_CHOICES: tuple[tuple[str, DeviceType, str], ...] = (
-    ("Peripheral IVC", DeviceType.PERIPHERAL_IV_CATHETER, ""),
-    ("Central line (jugular)", DeviceType.CENTRAL_VENOUS_CATHETER, "jugular"),
-    ("Central line (saphenous)", DeviceType.CENTRAL_VENOUS_CATHETER, "saphenous"),
-    ("Chest tube", DeviceType.CHEST_TUBE, ""),
-    ("Urinary catheter", DeviceType.URINARY_CATHETER, ""),
-    ("Drain", DeviceType.ABDOMINAL_DRAIN, ""),
-    ("Fecal foley", DeviceType.FECAL_FOLEY, ""),
+
+@dataclass(frozen=True, slots=True)
+class DeviceChoice:
+    """Describe the questions needed to place one common device."""
+
+    label: str
+    device_type: DeviceType
+    location_hint: str = ""
+    ask_for_size: bool = True
+    ask_for_location: bool = True
+    fixed_location: str = ""
+    side_location_suffix: str = ""
+
+
+_DEVICE_CHOICES: tuple[DeviceChoice, ...] = (
+    DeviceChoice("Peripheral IVC", DeviceType.PERIPHERAL_IV_CATHETER),
+    DeviceChoice(
+        "Jugular line",
+        DeviceType.CENTRAL_VENOUS_CATHETER,
+        "jugular",
+        ask_for_location=False,
+        side_location_suffix="jugular",
+    ),
+    DeviceChoice(
+        "Long line",
+        DeviceType.LONG_LINE,
+        ask_for_location=False,
+        side_location_suffix="",
+    ),
+    DeviceChoice("Chest tube", DeviceType.CHEST_TUBE),
+    DeviceChoice(
+        "U-cath",
+        DeviceType.URINARY_CATHETER,
+        ask_for_location=False,
+        fixed_location="U-cath",
+    ),
+    DeviceChoice(
+        "Fecal foley",
+        DeviceType.FECAL_FOLEY,
+        ask_for_location=False,
+        fixed_location="Fecal foley",
+    ),
+    DeviceChoice("Drain", DeviceType.ABDOMINAL_DRAIN, ask_for_size=False),
+    DeviceChoice("NG tube", DeviceType.NASOGASTRIC_TUBE),
+    DeviceChoice("Esophagostomy tube", DeviceType.ESOPHAGOSTOMY_TUBE),
 )
 
 
@@ -46,21 +85,20 @@ class InstrumentationPanel(QWidget):
         self.checkboxes: dict[str, QCheckBox] = {}
 
         guidance = QLabel(
-            ("Check a device; press Enter to skip optional size, location, or placement date. "
-             if sys.platform == "darwin"
-             else "Check a device to record its size, location, and placement date. ")
-            +
-            "Active devices carry to the next hospital day."
+            "Check a device to record its applicable details and placement date. "
+            "Active devices and additional free-text lines carry to the next hospital day."
         )
         guidance.setWordWrap(True)
         choices = QGridLayout()
-        for index, (label, _device_type, _location_hint) in enumerate(_DEVICE_CHOICES):
-            checkbox = QCheckBox(label)
-            checkbox.setObjectName("device_" + label.casefold().replace(" ", "_"))
-            checkbox.toggled.connect(
-                lambda checked, label=label: self._device_toggled(label, checked)
+        for index, choice in enumerate(_DEVICE_CHOICES):
+            checkbox = QCheckBox(choice.label)
+            checkbox.setObjectName(
+                "device_" + choice.label.casefold().replace(" ", "_")
             )
-            self.checkboxes[label] = checkbox
+            checkbox.toggled.connect(
+                lambda checked, label=choice.label: self._device_toggled(label, checked)
+            )
+            self.checkboxes[choice.label] = checkbox
             choices.addWidget(checkbox, index // 2, index % 2)
 
         self.editor = QPlainTextEdit()
@@ -89,9 +127,9 @@ class InstrumentationPanel(QWidget):
         self.editor.blockSignals(False)
         self._rebuilding = True
         try:
-            for label, device_type, hint in _DEVICE_CHOICES:
-                self.checkboxes[label].setChecked(
-                    any(self._matches(device, device_type, hint) for device in active)
+            for choice in _DEVICE_CHOICES:
+                self.checkboxes[choice.label].setChecked(
+                    any(self._matches(device, choice) for device in active)
                 )
         finally:
             self._rebuilding = False
@@ -117,15 +155,16 @@ class InstrumentationPanel(QWidget):
         set_plain_text_safely(self.editor, values.get("lines", ""), force=True)
         self._mark_dirty()
 
+    @non_reentrant
     def _device_toggled(self, label: str, checked: bool) -> None:
         if self._rebuilding:
             return
-        _, device_type, hint = next(item for item in _DEVICE_CHOICES if item[0] == label)
+        choice = next(item for item in _DEVICE_CHOICES if item.label == label)
         matching = next(
             (
                 device
                 for device in self._devices.values()
-                if self._matches(device, device_type, hint)
+                if self._matches(device, choice)
             ),
             None,
         )
@@ -136,45 +175,40 @@ class InstrumentationPanel(QWidget):
         if matching is not None:
             return
 
-        size, accepted = QInputDialog.getText(self, f"Add {label}", "Size:")
-        if not accepted:
+        entry = self._ask_device_entry(label, choice)
+        if entry is None:
             self._restore_checkbox(label)
             return
-        location, accepted = QInputDialog.getText(
-            self, f"Add {label}", "Location:", text=hint
-        )
-        if not accepted or (not location.strip() and sys.platform != "darwin"):
-            self._restore_checkbox(label)
-            return
-        placed_text, accepted = QInputDialog.getText(
-            self,
-            f"Add {label}",
-            "Date placed (YYYY-MM-DD):",
-            text="" if sys.platform == "darwin" else date.today().isoformat(),
-        )
-        if not accepted:
-            self._restore_checkbox(label)
-            return
-        try:
-            placed_date = (
-                None if sys.platform == "darwin" and not placed_text.strip()
-                else date.fromisoformat(placed_text.strip())
+        location = choice.fixed_location
+        if choice.side_location_suffix or choice.device_type is DeviceType.LONG_LINE:
+            location = " ".join(
+                part for part in (entry.side, choice.side_location_suffix) if part
             )
-        except ValueError:
-            self._controller.error_raised.emit(
-                "Invalid placement date", "Enter the date as YYYY-MM-DD."
-            )
-            self._restore_checkbox(label)
-            return
+        elif choice.ask_for_location:
+            location = entry.location
         local_zone = datetime.now().astimezone().tzinfo
-        placed_at = (
-            datetime.combine(placed_date, time(hour=8), tzinfo=local_zone)
-            if placed_date is not None else None
-        )
+        placed_at = datetime.combine(entry.placed_on, time(hour=8), tzinfo=local_zone)
         if self._controller.add_device(
-            device_type, location.strip() or hint, placed_at, size=size.strip() or None
+            choice.device_type, location.strip(), placed_at, size=entry.size or None
         ) is None:
             self._restore_checkbox(label)
+
+    def _ask_device_entry(self, label: str, choice: DeviceChoice) -> DeviceEntry | None:
+        """Collect every needed detail on one form instead of a chain of prompts."""
+        ask_side = bool(
+            choice.side_location_suffix or choice.device_type is DeviceType.LONG_LINE
+        )
+        dialog = DeviceEntryDialog(
+            label,
+            ask_size=choice.ask_for_size,
+            ask_side=ask_side,
+            ask_location=choice.ask_for_location and not ask_side,
+            location_hint=choice.location_hint,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.entry
 
     def _restore_checkbox(self, label: str) -> None:
         self._rebuilding = True
@@ -182,12 +216,12 @@ class InstrumentationPanel(QWidget):
         self._rebuilding = False
 
     @staticmethod
-    def _matches(device: Device, device_type: DeviceType, hint: str) -> bool:
-        if device.device_type is not device_type:
+    def _matches(device: Device, choice: DeviceChoice) -> bool:
+        if device.device_type is not choice.device_type:
             return False
-        if not hint:
+        if not choice.location_hint:
             return True
-        return hint in device.anatomical_location.casefold()
+        return choice.location_hint in device.anatomical_location.casefold()
 
     def _mark_dirty(self) -> None:
         self._controller.mark_editor_dirty(
@@ -195,7 +229,14 @@ class InstrumentationPanel(QWidget):
             self._save_pending,
             base_values=self._base_values,
             draft_values=self.recovery_values,
+            save_draft=self._save_draft,
         )
+
+    def _save_draft(self, values: dict[str, str]) -> None:
+        if self._controller.replace_device_lines(
+            tuple(values.get("lines", "").splitlines())
+        ) is None:
+            raise RuntimeError("Instrumentation text could not be saved.")
 
     def _save_pending(self) -> None:
         if not self.save():

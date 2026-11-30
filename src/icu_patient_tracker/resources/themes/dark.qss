@@ -38,8 +38,26 @@ QPushButton {
 
 QPushButton:hover { background-color: #3a424b; }
 QPushButton:disabled { color: #777f88; }
-QTabBar::tab { padding: 6px 12px; background-color: #272b30; }
-QTabBar::tab:selected { background-color: #39414a; }
+QTabWidget::pane {
+    background-color: #202326;
+    border: 1px solid #454c55;
+}
+QTabBar::tab {
+    min-width: 72px;
+    padding: 6px 12px;
+    margin-right: 2px;
+    background-color: #272b30;
+    color: #d9dee3;
+    border: 1px solid #454c55;
+    border-bottom: none;
+}
+QTabBar::tab:hover { background-color: #333a41; color: #ffffff; }
+QTabBar::tab:selected {
+    background-color: #39414a;
+    color: #ffffff;
+    font-weight: 700;
+}
+QTabBar::tab:disabled { background-color: #24282c; color: #777f88; }
 QGroupBox {
     border: 1px solid #454c55;
     margin-top: 8px;

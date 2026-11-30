@@ -10,10 +10,43 @@ QMenuBar, QMenu, QToolBar, QStatusBar { background-color: #ffffff; color: #1f293
 QMenuBar::item:selected, QMenu::item:selected { background-color: #cfe0f5; }
 QLineEdit, QPlainTextEdit, QListView, QComboBox, QSpinBox, QDoubleSpinBox {
     background-color: #ffffff;
+    color: #1f2933;
     border: 1px solid #aeb8c2;
     selection-background-color: #2f6fad;
+    selection-color: #ffffff;
 }
-QPushButton { min-height: 28px; padding: 2px 8px; }
+QPushButton {
+    min-height: 28px;
+    padding: 2px 8px;
+    background-color: #ffffff;
+    color: #1f2933;
+    border: 1px solid #aeb8c2;
+}
+QPushButton:hover { background-color: #e1ebf6; color: #172b3a; }
+QPushButton:pressed { background-color: #cfe0f5; color: #172b3a; }
+QPushButton:disabled { background-color: #edf0f3; color: #687580; }
+QCheckBox, QRadioButton { color: #1f2933; }
+QCheckBox:disabled, QRadioButton:disabled { color: #687580; }
+QTabWidget::pane {
+    background-color: #ffffff;
+    border: 1px solid #aeb8c2;
+}
+QTabBar::tab {
+    min-width: 72px;
+    padding: 6px 12px;
+    margin-right: 2px;
+    background-color: #dfe5eb;
+    color: #263746;
+    border: 1px solid #aeb8c2;
+    border-bottom: none;
+}
+QTabBar::tab:hover { background-color: #cfe0f5; color: #172b3a; }
+QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #004f91;
+    font-weight: 700;
+}
+QTabBar::tab:disabled { background-color: #edf0f3; color: #687580; }
 QGroupBox {
     border: 1px solid #aeb8c2;
     margin-top: 8px;
@@ -22,7 +55,6 @@ QGroupBox {
 QGroupBox::title { color: #0b5da8; subcontrol-origin: margin; left: 8px; padding: 0 3px; }
 #patientNameEditor { font-size: 15pt; font-weight: 700; }
 #censusStatus { color: #60758a; }
-QTabBar::tab:selected { font-weight: 700; color: #004f91; }
 #patientHeader { font-size: 17pt; font-weight: 700; color: #172b3a; }
 #popupPatientHeader { font-size: 17pt; font-weight: 700; color: #172b3a; }
 #runningProblemList { background-color: #ffffff; }

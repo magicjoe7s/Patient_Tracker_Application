@@ -6,6 +6,7 @@ from typing import Protocol
 from uuid import UUID
 
 from icu_patient_tracker.domain.device import Device
+from icu_patient_tracker.domain.enums import SOAPDocumentType
 from icu_patient_tracker.domain.hospital_day import HospitalDay
 from icu_patient_tracker.domain.patient import Patient
 from icu_patient_tracker.persistence.exceptions import PersistenceError
@@ -73,18 +74,71 @@ class ClipboardService(ServiceBase):
         self._write(name)
         return name
 
-    def copy_soap(self, patient_id: UUID, day_id: UUID) -> str:
+    def copy_soap(
+        self, patient_id: UUID, day_id: UUID, document_id: UUID | None = None
+    ) -> str:
         with self._unit_of_work_factory() as unit_of_work:
             patient = self._patient(unit_of_work, patient_id)
             day = self._day(patient, day_id)
-            document = day.soap_documents[-1] if day.soap_documents else None
+            document = next(
+                (item for item in day.soap_documents if item.id == document_id),
+                None,
+            )
+            if document is None and document_id is None:
+                document = next(
+                    (
+                        item
+                        for item in reversed(day.soap_documents)
+                        if item.document_type is SOAPDocumentType.DAILY
+                    ),
+                    None,
+                )
             text = document.markdown_text if document is not None else ""
         if not text.strip():
             raise ClipboardServiceError("SOAP text is empty. Save the SOAP before copying it.")
         exported = normalize_clipboard_newlines(text)
         self._write(exported)
-        self.set_emr_uploaded(patient_id, day_id, True)
+        if document is None:
+            raise ClipboardServiceError("The selected document was not found.")
+        self.set_document_emr_uploaded(patient_id, day_id, document.id, True)
         return exported
+
+    def set_document_emr_uploaded(
+        self,
+        patient_id: UUID,
+        day_id: UUID,
+        document_id: UUID,
+        uploaded: bool,
+    ) -> HospitalDay:
+        try:
+            with self._unit_of_work_factory() as unit_of_work:
+                patient = self._patient(unit_of_work, patient_id)
+                day = self._day(patient, day_id)
+                document = next(
+                    (item for item in day.soap_documents if item.id == document_id),
+                    None,
+                )
+                if document is None:
+                    raise ClipboardServiceError("The selected document was not found.")
+                document.set_emr_uploaded(uploaded)
+                if document.document_type is SOAPDocumentType.DAILY:
+                    day.set_emr_uploaded(uploaded)
+                else:
+                    states = {
+                        item.document_type: item.emr_uploaded
+                        for item in day.soap_documents
+                        if item.document_type
+                        in {SOAPDocumentType.ADMISSION, SOAPDocumentType.PROGRESS}
+                    }
+                    day.set_emr_uploaded(
+                        states.get(SOAPDocumentType.ADMISSION, False)
+                        and states.get(SOAPDocumentType.PROGRESS, False)
+                    )
+                unit_of_work.patients.save(patient)
+        except PersistenceError as error:
+            raise self._translate(error) from error
+        self._publisher.publish(HospitalDayChanged(str(day_id), "emr_upload_state_changed"))
+        return day
 
     def set_emr_uploaded(self, patient_id: UUID, day_id: UUID, uploaded: bool) -> HospitalDay:
         try:
@@ -92,6 +146,16 @@ class ClipboardService(ServiceBase):
                 patient = self._patient(unit_of_work, patient_id)
                 day = self._day(patient, day_id)
                 day.set_emr_uploaded(uploaded)
+                daily = next(
+                    (
+                        item
+                        for item in reversed(day.soap_documents)
+                        if item.document_type is SOAPDocumentType.DAILY
+                    ),
+                    None,
+                )
+                if daily is not None:
+                    daily.set_emr_uploaded(uploaded)
                 unit_of_work.patients.save(patient)
         except PersistenceError as error:
             raise self._translate(error) from error

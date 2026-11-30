@@ -1,9 +1,13 @@
 """Loss-prevention tests for patient snapshot reconciliation."""
 
+import copy
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 
+from icu_patient_tracker.domain.enums import RoundShiftType
+from icu_patient_tracker.domain.rounds import RoundNote, RoundPatientReview
 from icu_patient_tracker.persistence.clinical_payload import decode_patient, encode_patient
 from icu_patient_tracker.sync.contracts import ChangePage, PushResult, ServerChange
 from tests.persistence.factories import make_representative_patient
@@ -25,6 +29,32 @@ def test_all_clinical_fields_roundtrip():
     patient = make_representative_patient()
     payload = encode_patient(patient)
     assert encode_patient(decode_patient(payload, patient.id)) == payload
+
+
+def test_rounds_fields_roundtrip_and_v1_payload_remains_readable():
+    patient = make_representative_patient()
+    review = RoundPatientReview(
+        patient.id,
+        uuid4(),
+        RoundShiftType.OVERNIGHT,
+        datetime(2026, 9, 9, 20, tzinfo=UTC),
+        0,
+        hospital_day_id=patient.hospital_days[-1].id,
+    )
+    review.notes.append(RoundNote("Recheck perfusion", datetime(2026, 9, 9, 22, tzinfo=UTC)))
+    patient.add_round_review(review)
+
+    payload = encode_patient(patient)
+    restored = decode_patient(payload, patient.id)
+    assert restored is not None
+    assert restored.round_reviews[0].notes[0].text == "Recheck perfusion"
+
+    v1_payload = copy.deepcopy(payload)
+    v1_payload["schema_version"] = 1
+    del v1_payload["patient"]["fields"]["_round_reviews"]
+    restored_v1 = decode_patient(v1_payload, patient.id)
+    assert restored_v1 is not None
+    assert restored_v1.round_reviews == ()
 
 
 def test_local_capture_rolls_back_with_patient(database_manager):

@@ -15,6 +15,7 @@ from icu_patient_tracker.persistence.exceptions import PersistenceError
 from icu_patient_tracker.services.common import ServiceBase
 from icu_patient_tracker.services.events import InstrumentationChanged
 from icu_patient_tracker.services.exceptions import InvalidOperationError, ResourceNotFoundError
+from icu_patient_tracker.utils.identity_matching import match_lines
 
 
 class InstrumentationService(ServiceBase):
@@ -157,16 +158,26 @@ def device_line(device: Device) -> str:
     label = {
         DeviceType.PERIPHERAL_IV_CATHETER: "Peripheral IVC",
         DeviceType.CENTRAL_VENOUS_CATHETER: "Central line",
+        DeviceType.LONG_LINE: "Long line",
         DeviceType.CHEST_TUBE: "Chest tube",
-        DeviceType.URINARY_CATHETER: "Urinary catheter",
+        DeviceType.URINARY_CATHETER: "U-cath",
         DeviceType.ABDOMINAL_DRAIN: "Drain",
         DeviceType.FECAL_FOLEY: "Fecal foley",
+        DeviceType.NASOGASTRIC_TUBE: "NG tube",
+        DeviceType.ESOPHAGOSTOMY_TUBE: "Esophagostomy tube",
     }.get(device.device_type, device.device_type.value.replace("_", " ").title())
-    details = [device.anatomical_location.strip()] if device.anatomical_location.strip() else []
-    if device.size:
+    details: list[str] = []
+    location = device.anatomical_location.strip()
+    if location and device.device_type not in {DeviceType.URINARY_CATHETER, DeviceType.FECAL_FOLEY}:
+        details.append(location)
+    if device.size and device.device_type not in {
+        DeviceType.ABDOMINAL_DRAIN,
+        DeviceType.SUBCUTANEOUS_DRAIN,
+    }:
         details.append(f"size {device.size}")
+    # Free-text additions may have no known placement date; never invent one.
     if device.placed_at is not None:
-        details.append(f"placed {device.placed_at.date().isoformat()}")
+        details.append(f"placed {device.placed_at:%m-%d}")
     return f"{label}: " + " | ".join(details) if details else label
 
 
@@ -231,25 +242,26 @@ def reconcile_instrumentation_lines(day: HospitalDay, lines: tuple[str, ...]) ->
     instrumentation = day.instrumentation
     unused = list(instrumentation.active_devices)
     retained: list[Device] = []
-    for line in lines:
-        selected = next((device for device in unused if device_line(device) == line), None)
+    # Identity-based matching keeps placement dates and device types attached to the
+    # right line when lines are inserted or reordered.
+    matches = match_lines(lines, unused, device_line)
+    for line, selected in zip(lines, matches, strict=True):
         if selected is not None:
             unused.remove(selected)
+            if device_line(selected) != line:
+                selected.device_type = DeviceType.OTHER
+                selected.update_details(anatomical_location=line)
             retained.append(selected)
             continue
-        if unused:
-            selected = unused.pop(0)
-            selected.device_type = DeviceType.OTHER
-            selected.update_details(anatomical_location=line)
-        else:
-            selected = Device(
-                instrumentation.patient_id,
-                instrumentation.hospital_day_id,
-                DeviceType.OTHER,
-                line,
-                None,
-            )
-            instrumentation.add(selected)
+        # Unmatched free text is a new device whose placement date is unknown.
+        selected = Device(
+            instrumentation.patient_id,
+            instrumentation.hospital_day_id,
+            DeviceType.OTHER,
+            line,
+            None,
+        )
+        instrumentation.add(selected)
         retained.append(selected)
     for omitted in unused:
         instrumentation.delete_record(omitted.id)

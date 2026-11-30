@@ -19,7 +19,7 @@ class AppConfig:
     database_path: Path = Path("patient_tracker.sqlite3")
     backup_directory: Path = Path("backups")
     backup_retention_count: int = 10
-    autosave_debounce_seconds: float = 2.0
+    autosave_debounce_seconds: float = 10.0
     autosave_retry_seconds: float = 5.0
     soap_daytime_resident: str = ""
     minimize_after_copy: bool = True
@@ -95,9 +95,9 @@ class ConfigManager:
         )
         backup_directory = raw_data.get("backup_directory", self._data_directory / "backups")
         backup_retention_count = raw_data.get("backup_retention_count", 10)
-        autosave_debounce_seconds = raw_data.get("autosave_debounce_seconds", 2.0)
-        if autosave_debounce_seconds == 0.7:
-            autosave_debounce_seconds = 2.0
+        autosave_debounce_seconds = raw_data.get("autosave_debounce_seconds", 10.0)
+        if autosave_debounce_seconds in {0.7, 2.0}:
+            autosave_debounce_seconds = 10.0
         autosave_retry_seconds = raw_data.get("autosave_retry_seconds", 5.0)
         soap_daytime_resident = raw_data.get("soap_daytime_resident", "")
         minimize_after_copy = raw_data.get("minimize_after_copy", True)

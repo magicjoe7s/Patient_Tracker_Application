@@ -30,6 +30,15 @@ def test_persistence_paths_and_scheduling_settings_round_trip(tmp_path: Path) ->
     assert loaded.minimize_after_copy is False
 
 
+def test_default_and_legacy_autosave_delay_use_lightweight_idle_window(tmp_path: Path) -> None:
+    manager = ConfigManager(tmp_path / "config.json")
+    assert manager.default_config().autosave_debounce_seconds == 10.0
+    manager.config_path.write_text(
+        '{"autosave_debounce_seconds": 2.0}', encoding="utf-8"
+    )
+    assert manager.load().autosave_debounce_seconds == 10.0
+
+
 def test_macos_default_data_directory_uses_application_support(monkeypatch) -> None:
     monkeypatch.setattr("icu_patient_tracker.app.config.sys.platform", "darwin")
     monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/Users/tester")))

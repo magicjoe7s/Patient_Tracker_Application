@@ -14,6 +14,7 @@ from PySide6.QtCore import QAbstractNativeEventFilter, QByteArray, QCoreApplicat
 
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 _CTYPES: Any = ctypes
@@ -109,6 +110,21 @@ class GlobalHotkeyManager:
                     MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
                     ord("R"),
                     callbacks["capture_diagnostic_result"],
+                ),
+                *(
+                    # Same keys as the in-app shortcut, so MRN copy also works while the
+                    # popup is minimized or another program (such as the EMR) has focus.
+                    (
+                        GlobalHotkey(
+                            0x4953,
+                            "Ctrl+Alt+M",
+                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                            ord("M"),
+                            callbacks["copy_mrn"],
+                        ),
+                    )
+                    if "copy_mrn" in callbacks
+                    else ()
                 ),
             )
         }

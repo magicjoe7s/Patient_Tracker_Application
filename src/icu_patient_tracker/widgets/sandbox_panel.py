@@ -1,4 +1,4 @@
-"""Day-owned Sandbox Markdown editor and explicit extraction workflow."""
+"""Day-owned Sandbox Markdown editor with automatically synchronized checklists."""
 
 from __future__ import annotations
 
@@ -16,12 +16,18 @@ from PySide6.QtWidgets import (
 
 from icu_patient_tracker.dialogs.sandbox_extraction_dialog import SandboxExtractionDialog
 from icu_patient_tracker.ui.controller import PresentationController
+from icu_patient_tracker.ui.input_navigation import InputNavigation
+from icu_patient_tracker.ui.reentrancy import non_reentrant
 from icu_patient_tracker.ui.text_refresh import set_plain_text_safely
 from icu_patient_tracker.utils.sandbox_input import format_sandbox_paste
 
 
 class SandboxMarkdownEdit(QPlainTextEdit):
     """Plain Markdown editor with conservative formatting of pasted text."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._input_navigation = InputNavigation((self,))
 
     def insertFromMimeData(self, source: QMimeData) -> None:
         if source.hasText():
@@ -31,7 +37,7 @@ class SandboxMarkdownEdit(QPlainTextEdit):
 
 
 class SandboxPanel(QWidget):
-    """Persist scratch text exactly and never extract tasks as a save side effect."""
+    """Persist scratch text and synchronize task checkbox changes on autosave."""
 
     popup_requested = Signal(str)
 
@@ -47,6 +53,7 @@ class SandboxPanel(QWidget):
         self.save_button = QPushButton("Save Sandbox")
         self.save_button.hide()
         self.extract_button = QPushButton("Preview checklist tasks")
+        self.extract_button.hide()
         self.popup_button = QPushButton("Pop out")
         buttons = QHBoxLayout()
         for button in (
@@ -57,6 +64,7 @@ class SandboxPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(self.status_label)
         layout.addWidget(self.editor)
+        layout.addWidget(QLabel("Checklist tasks sync automatically: - [ ] open, - [x] completed."))
         layout.addLayout(buttons)
         self.save_button.clicked.connect(self.save)
         self.extract_button.clicked.connect(self.preview_extraction)
@@ -93,6 +101,7 @@ class SandboxPanel(QWidget):
         self.status_label.setText("Saved")
         return True
 
+    @non_reentrant
     def preview_extraction(self) -> None:
         """Save, preview, and require confirmation before creating any task."""
         if not self.save():
@@ -137,7 +146,12 @@ class SandboxPanel(QWidget):
             self._save_pending,
             base_values=self._base_recovery_values,
             draft_values=self.recovery_values,
+            save_draft=self._save_draft,
         )
+
+    def _save_draft(self, values: dict[str, str]) -> None:
+        if self._controller.save_sandbox(values.get("markdown_text", "")) is None:
+            raise RuntimeError("Sandbox editor could not be saved.")
 
     def recovery_values(self) -> dict[str, str]:
         return {"markdown_text": self.editor.toPlainText()}

@@ -115,7 +115,21 @@ class ActionRegistry:
         lines.extend(
             (
                 "",
+                "Workspace tabs (same keys in ICU, ER, and Hospitalist mode)",
+                "- Ctrl+1 Chart (ER: APSO) · Ctrl+2 Note (SOAP / APSO / Daily Summary) · "
+                "Ctrl+3 Sandbox · Ctrl+4 Problems · Ctrl+5 Diagnostics · Ctrl+6 Devices · "
+                "Ctrl+7 Tasks · Ctrl+9 last tab.",
+                "",
+                "Popup shortcuts",
+                "- All registered shortcuts above also work in the patient popup.",
+                "- The numbered tab keys work in the popup; sections without a popup "
+                "editor open in Main.",
+                "- Ctrl+Tab / Ctrl+Shift+Tab cycle popup editors. Alt+S opens the note.",
+                "- Pin and size shortcuts apply to the popup while it is in use.",
+                "",
                 "Text editing",
+                "- Alt+A from any workspace or the Task Board — Start a new problem "
+                "for the selected patient in the free-form editor.",
                 "- Standard copy, cut, paste, select-all, undo, redo, and word-editing "
                 "shortcuts remain native to focused editors.",
             )
@@ -128,6 +142,24 @@ class ActionRegistry:
 
 
 DEFAULT_ACTIONS = (
+    ActionDefinition(
+        "new_problem",
+        "New Problem",
+        "Start a problem for the selected patient in the free-form editor.",
+        "Tools",
+        False,
+        ("Alt+A",),
+        ("new problem", "add problem"),
+    ),
+    ActionDefinition(
+        "bulk_add_patients",
+        "Bulk Add Patients",
+        "Add a list of patients with identity, code status, and care mode.",
+        "File",
+        True,
+        (),
+        ("bulk add", "bulk patients", "admissions"),
+    ),
     ActionDefinition(
         "new_patient",
         "New Patient",
@@ -182,6 +214,42 @@ DEFAULT_ACTIONS = (
         True,
         ("Ctrl+F",),
         ("focus search",),
+    ),
+    ActionDefinition(
+        "quick_switch",
+        "Go to Patient…",
+        "Jump to a patient by typing part of a name or MRN.",
+        "Navigate",
+        True,
+        ("Ctrl+G",),
+        ("go", "goto", "switch"),
+    ),
+    ActionDefinition(
+        "next_open_work",
+        "Next Patient With Open Work",
+        "Jump to the next census patient with overdue, open, or pending tasks.",
+        "Navigate",
+        False,
+        ("F8",),
+        ("next work", "next task"),
+    ),
+    ActionDefinition(
+        "previous_open_work",
+        "Previous Patient With Open Work",
+        "Jump to the previous census patient with overdue, open, or pending tasks.",
+        "Navigate",
+        False,
+        ("Shift+F8",),
+        ("previous work", "prev task"),
+    ),
+    ActionDefinition(
+        "disposition",
+        "Disposition…",
+        "One-key disposition menu: Home, IMC, admit to ICU or Hospitalist, archive.",
+        "Navigate",
+        False,
+        ("Ctrl+Alt+D",),
+        ("dispo", "disposition"),
     ),
     ActionDefinition(
         "previous_patient",
@@ -245,7 +313,7 @@ DEFAULT_ACTIONS = (
     ActionDefinition(
         "patient_popup",
         "Patient Popup",
-        "Open the SOAP popup.",
+        "Switch between the patient popup and main workspace.",
         "Tools",
         True,
         ("Ctrl+P",),
@@ -279,6 +347,15 @@ DEFAULT_ACTIONS = (
         ("tasks", "task board", "board"),
     ),
     ActionDefinition(
+        "rounds",
+        "Start / Resume Rounds",
+        "Open guided day or overnight rounds.",
+        "Tools",
+        True,
+        ("Ctrl+Alt+R",),
+        ("rounds", "start rounds", "resume rounds"),
+    ),
+    ActionDefinition(
         "pending_diagnostics",
         "Pending Diagnostics",
         "Open selected-day diagnostics.",
@@ -306,12 +383,21 @@ DEFAULT_ACTIONS = (
     ),
     ActionDefinition(
         "toggle_pin",
-        "Toggle Main Window Pin",
-        "Toggle always-on-top for the main window.",
+        "Toggle Window Pin",
+        "Toggle always-on-top for the active main window or patient popup.",
         "View",
         False,
         ("Ctrl+Alt+P",),
         ("pin", "toggle pin"),
+    ),
+    ActionDefinition(
+        "toggle_menu_bar",
+        "Show Menu Bar",
+        "Show the hidden menu bar for keyboard navigation (Windows standard F10).",
+        "View",
+        False,
+        ("F10",),
+        ("menu", "menu bar"),
     ),
     ActionDefinition(
         "toggle_sidebar",
@@ -356,6 +442,24 @@ DEFAULT_ACTIONS = (
         False,
         (),
         ("copy", "copy soap"),
+    ),
+    ActionDefinition(
+        "copy_mrn",
+        "Copy MRN",
+        "Copy the selected patient's MRN.",
+        "Tools",
+        False,
+        ("Ctrl+Alt+M",),
+        ("copy mrn", "mrn"),
+    ),
+    ActionDefinition(
+        "undo_note_sync",
+        "Undo Last Note Change",
+        "Revert the chart changes made by the last note edit; typed text is kept.",
+        "Tools",
+        False,
+        (),
+        ("undo note", "undo note change"),
     ),
     ActionDefinition(
         "analytics",

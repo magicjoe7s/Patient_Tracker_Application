@@ -10,6 +10,7 @@ from uuid import UUID
 from icu_patient_tracker.domain.enums import (
     Acuity,
     AdmissionStatus,
+    CareMode,
     CodeStatus,
     ReproductiveStatus,
     Sex,
@@ -25,6 +26,17 @@ from icu_patient_tracker.persistence.exceptions import (
 from icu_patient_tracker.services.common import ServiceBase, UnitOfWorkFactory
 from icu_patient_tracker.services.events import EventPublisher, PatientChanged
 from icu_patient_tracker.services.exceptions import InvalidOperationError, PatientNotFoundError
+
+
+@dataclass(frozen=True, slots=True)
+class NewPatientEntry:
+    """One row of a bulk admission list."""
+
+    name: str
+    mrn: str | None
+    species: str
+    code_status: CodeStatus = CodeStatus.UNKNOWN
+    care_mode: CareMode = CareMode.ICU
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,9 +79,10 @@ class PatientService(ServiceBase):
         estimated_age_years: float | None = None,
         body_weight_kg: float | None = None,
         one_line_summary: str = "",
-        code_status: CodeStatus = CodeStatus.FULL_CODE,
+        code_status: CodeStatus = CodeStatus.UNKNOWN,
         blood_type: str | None = None,
         acuity: Acuity = Acuity.UNKNOWN,
+        care_mode: CareMode = CareMode.ICU,
     ) -> Patient:
         try:
             patient = Patient(
@@ -86,6 +99,7 @@ class PatientService(ServiceBase):
                 code_status=code_status,
                 blood_type=blood_type,
                 acuity=acuity,
+                care_mode=care_mode,
             )
             current_time = self._now()
             initial_start = datetime.combine(
@@ -119,6 +133,56 @@ class PatientService(ServiceBase):
         self._publisher.publish(PatientChanged(str(patient.id), "created"))
         return patient
 
+    def create_many(self, entries: tuple[NewPatientEntry, ...]) -> tuple[Patient, ...]:
+        """Validate and admit the whole list in one transaction, or save none."""
+        if not entries:
+            raise InvalidOperationError("Enter at least one patient.")
+        patients: list[Patient] = []
+        current_time = self._now()
+        initial_start = datetime.combine(
+            current_time.date(), time(hour=8), tzinfo=current_time.tzinfo
+        )
+        try:
+            with self._unit_of_work_factory() as unit_of_work:
+                existing = unit_of_work.patients.list()
+                recorded_ids = {p.mrn for p in existing if p.mrn is not None}
+                next_order = max(
+                    (p.active_order for p in existing
+                     if p.admission_status is AdmissionStatus.ADMITTED), default=-1
+                ) + 1
+                for row, entry in enumerate(entries, start=1):
+                    mrn = entry.mrn.strip() if entry.mrn is not None else ""
+                    if mrn and mrn in recorded_ids:
+                        raise InvalidOperationError(
+                            f"Row {row}: ID {mrn} is already recorded or repeated in this list. "
+                            "Use Readmit Patient for an existing chart. No patients were added."
+                        )
+                    try:
+                        patient = Patient(
+                            name=entry.name, mrn=mrn or None, species=entry.species,
+                            code_status=entry.code_status, care_mode=entry.care_mode,
+                        )
+                    except DomainError as error:
+                        raise InvalidOperationError(f"Row {row}: {error}") from error
+                    patient.add_hospital_day(HospitalDay(
+                        patient_id=patient.id, calendar_date=initial_start.date(),
+                        day_number=1, start_at=initial_start,
+                    ))
+                    patient.set_active_order(next_order + len(patients))
+                    unit_of_work.patients.add(patient)
+                    patients.append(patient)
+                    if mrn:
+                        recorded_ids.add(mrn)
+        except DuplicateIdentityError as error:
+            raise InvalidOperationError(
+                "An ID is already recorded. No patients were added; review the list."
+            ) from error
+        except PersistenceError as error:
+            raise self._translate(error) from error
+        for patient in patients:
+            self._publisher.publish(PatientChanged(str(patient.id), "created"))
+        return tuple(patients)
+
     def get(self, patient_id: UUID) -> Patient:
         try:
             with self._unit_of_work_factory() as unit_of_work:
@@ -139,15 +203,12 @@ class PatientService(ServiceBase):
     def list(self, *, status: AdmissionStatus | None = None) -> tuple[Patient, ...]:
         try:
             with self._unit_of_work_factory() as unit_of_work:
-                patients = unit_of_work.patients.list()
+                patients = unit_of_work.patients.list(status=status)
         except PersistenceError as error:
             raise self._translate(error) from error
-        selected = (
-            patients
-            if status is None
-            else tuple(p for p in patients if p.admission_status is status)
+        return tuple(
+            sorted(patients, key=lambda p: (p.active_order, p.name.casefold(), str(p.id)))
         )
-        return tuple(sorted(selected, key=lambda p: (p.active_order, p.name.casefold(), str(p.id))))
 
     def summaries(self, *, status: AdmissionStatus | None = None) -> tuple[PatientSummary, ...]:
         return tuple(
@@ -189,6 +250,14 @@ class PatientService(ServiceBase):
     def update_mrn(self, patient_id: UUID, mrn: str | None) -> Patient:
         """Correct or clear an MRN while retaining immutable patient identity."""
         return self._change(patient_id, "mrn", lambda patient: patient.update_mrn(mrn))
+
+    def change_care_mode(self, patient_id: UUID, care_mode: CareMode) -> Patient:
+        """Switch presentation workflow while preserving all clinical documents."""
+        return self._change(
+            patient_id,
+            f"care-mode:{care_mode.value}",
+            lambda patient: patient.change_care_mode(care_mode),
+        )
 
     def update_species(self, patient_id: UUID, species: str) -> Patient:
         """Correct species, including an imported Unknown value."""

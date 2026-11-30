@@ -13,6 +13,12 @@ from icu_patient_tracker.domain.patient import Patient
 from icu_patient_tracker.domain.problem import Problem
 from icu_patient_tracker.domain.problem_list import ProblemList
 from icu_patient_tracker.domain.reminder import Reminder
+from icu_patient_tracker.domain.rounds import (
+    RoundNote,
+    RoundPass,
+    RoundPatientReview,
+    RoundPromotion,
+)
 from icu_patient_tracker.domain.soap_document import SOAPDocument
 from icu_patient_tracker.domain.task import Task
 from icu_patient_tracker.persistence.orm_models import (
@@ -24,6 +30,10 @@ from icu_patient_tracker.persistence.orm_models import (
     ProblemListRecord,
     ProblemRecord,
     ReminderRecord,
+    RoundNoteRecord,
+    RoundPassRecord,
+    RoundPatientReviewRecord,
+    RoundPromotionRecord,
     SOAPDocumentRecord,
     SOAPProblemReferenceRecord,
     TaskRecord,
@@ -47,11 +57,13 @@ def patient_to_record(patient: Patient) -> PatientRecord:
         code_status=patient.code_status,
         blood_type=patient.blood_type,
         acuity=patient.acuity,
+        care_mode=patient.care_mode,
         admission_status=patient.admission_status,
         active_order=patient.active_order,
         created_at=patient.created_at,
         updated_at=patient.updated_at,
         hospital_days=[hospital_day_to_record(day) for day in patient.hospital_days],
+        round_reviews=[round_review_to_record(review) for review in patient.round_reviews],
     )
     tasks_by_id = {
         task.id: task for hospital_day in record.hospital_days for task in hospital_day.tasks
@@ -80,6 +92,52 @@ def patient_to_record(patient: Patient) -> PatientRecord:
                     f"{document.amends_document_id} outside the patient aggregate."
                 ) from error
     return record
+
+
+def round_review_to_record(review: RoundPatientReview) -> RoundPatientReviewRecord:
+    return RoundPatientReviewRecord(
+        id=review.id,
+        patient_id=review.patient_id,
+        hospital_day_id=review.hospital_day_id,
+        shift_id=review.shift_id,
+        shift_type=review.shift_type,
+        started_at=review.started_at,
+        ended_at=review.ended_at,
+        position=review.position,
+        segment=review.segment,
+        passes=[
+            RoundPassRecord(
+                id=item.id,
+                reviewed_at=item.reviewed_at,
+                confirmations_json=json.dumps(item.confirmations),
+                review_update=item.review_update,
+                warnings_acknowledged=item.warnings_acknowledged,
+                next_check_at=item.next_check_at,
+                recheck_task_id=item.recheck_task_id,
+                published_at=item.published_at,
+            )
+            for item in review.passes
+        ],
+        notes=[
+            RoundNoteRecord(
+                id=item.id,
+                text=item.text,
+                occurred_at=item.occurred_at,
+                status=item.status,
+                promotions=[
+                    RoundPromotionRecord(
+                        id=promotion.id,
+                        destination=promotion.destination,
+                        target_id=promotion.target_id,
+                        promoted_at=promotion.promoted_at,
+                        published_at=promotion.published_at,
+                    )
+                    for promotion in item.promotions
+                ],
+            )
+            for item in review.notes
+        ],
+    )
 
 
 def hospital_day_to_record(hospital_day: HospitalDay) -> HospitalDayRecord:
@@ -116,6 +174,7 @@ def hospital_day_to_record(hospital_day: HospitalDay) -> HospitalDayRecord:
         faculty=hospital_day.faculty,
         sandbox_text=hospital_day.sandbox_text,
         emr_uploaded=hospital_day.emr_uploaded,
+        problem_review_enabled=hospital_day.problem_review_enabled,
         created_at=hospital_day.created_at,
         updated_at=hospital_day.updated_at,
         problem_list=problem_list_record,
@@ -155,6 +214,7 @@ def problem_to_record(problem: Problem) -> ProblemRecord:
         ordering_position=problem.ordering_position,
         lineage_id=problem.lineage_id,
         source_problem_id=problem.source_problem_id,
+        relevance_reviewed_at=problem.relevance_reviewed_at,
         occurrence_number=problem.occurrence_number,
         created_at=problem.created_at,
         updated_at=problem.updated_at,
@@ -274,6 +334,7 @@ def soap_document_to_record(document: SOAPDocument) -> SOAPDocumentRecord:
         status=document.status,
         amends_document_id=document.amends_document_id,
         finalized_at=document.finalized_at,
+        emr_uploaded=document.emr_uploaded,
         created_at=document.created_at,
         updated_at=document.updated_at,
         problem_links=[
@@ -303,6 +364,7 @@ def patient_from_record(record: PatientRecord) -> Patient:
         code_status=record.code_status,
         blood_type=record.blood_type,
         acuity=record.acuity,
+        care_mode=record.care_mode,
         admission_status=record.admission_status,
         active_order=record.active_order,
         created_at=record.created_at,
@@ -310,8 +372,56 @@ def patient_from_record(record: PatientRecord) -> Patient:
     )
     for hospital_day_record in record.hospital_days:
         patient.add_hospital_day(hospital_day_from_record(hospital_day_record, record.id))
+    for review_record in record.round_reviews:
+        patient.add_round_review(round_review_from_record(review_record))
     patient.updated_at = record.updated_at
     return patient
+
+
+def round_review_from_record(record: RoundPatientReviewRecord) -> RoundPatientReview:
+    return RoundPatientReview(
+        patient_id=record.patient_id,
+        shift_id=record.shift_id,
+        shift_type=record.shift_type,
+        started_at=record.started_at,
+        ended_at=record.ended_at,
+        position=record.position,
+        segment=record.segment,
+        hospital_day_id=record.hospital_day_id,
+        id=record.id,
+        passes=[
+            RoundPass(
+                reviewed_at=item.reviewed_at,
+                confirmations=tuple(json.loads(item.confirmations_json)),
+                review_update=item.review_update,
+                warnings_acknowledged=item.warnings_acknowledged,
+                next_check_at=item.next_check_at,
+                recheck_task_id=item.recheck_task_id,
+                published_at=item.published_at,
+                id=item.id,
+            )
+            for item in record.passes
+        ],
+        notes=[
+            RoundNote(
+                text=item.text,
+                occurred_at=item.occurred_at,
+                status=item.status,
+                id=item.id,
+                promotions=[
+                    RoundPromotion(
+                        destination=promotion.destination,
+                        target_id=promotion.target_id,
+                        promoted_at=promotion.promoted_at,
+                        published_at=promotion.published_at,
+                        id=promotion.id,
+                    )
+                    for promotion in item.promotions
+                ],
+            )
+            for item in record.notes
+        ],
+    )
 
 
 def hospital_day_from_record(record: HospitalDayRecord, patient_id: UUID) -> HospitalDay:
@@ -333,6 +443,7 @@ def hospital_day_from_record(record: HospitalDayRecord, patient_id: UUID) -> Hos
         faculty=record.faculty,
         sandbox_text=record.sandbox_text,
         emr_uploaded=record.emr_uploaded,
+        problem_review_enabled=record.problem_review_enabled,
         id=record.id,
         created_at=record.created_at,
         updated_at=record.updated_at,
@@ -381,6 +492,7 @@ def problem_from_record(record: ProblemRecord, patient_id: UUID, day_id: UUID) -
         ordering_position=record.ordering_position,
         lineage_id=record.lineage_id,
         source_problem_id=record.source_problem_id,
+        relevance_reviewed_at=record.relevance_reviewed_at,
         occurrence_number=record.occurrence_number,
         id=record.id,
         created_at=record.created_at,
@@ -520,6 +632,7 @@ def soap_document_from_record(record: SOAPDocumentRecord, patient_id: UUID) -> S
         status=record.status,
         amends_document_id=record.amends_document_id,
         finalized_at=record.finalized_at,
+        emr_uploaded=record.emr_uploaded,
         id=record.id,
         created_at=record.created_at,
         updated_at=record.updated_at,

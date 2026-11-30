@@ -5,15 +5,19 @@ from pathlib import Path
 
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 
 from icu_patient_tracker.app.bootstrap import ApplicationRuntime, create_runtime
 from icu_patient_tracker.app.config import AppConfig, ConfigManager
+from icu_patient_tracker.dialogs.device_entry_dialog import DeviceEntryDialog
+from icu_patient_tracker.dialogs.new_patient_dialog import NewPatientDialog
 from icu_patient_tracker.domain.enums import (
     Acuity,
     AdmissionStatus,
+    CareMode,
     ClinicalPriority,
     CodeStatus,
+    DeviceType,
     ProblemStatus,
     TaskBucket,
     TaskCategory,
@@ -22,6 +26,18 @@ from icu_patient_tracker.domain.enums import (
 from icu_patient_tracker.services.search_service import SearchSort
 
 START = datetime(2026, 7, 20, 8, tzinfo=UTC)
+
+
+def wait_for(predicate, runtime: ApplicationRuntime, timeout_ms: int = 10_000) -> bool:
+    """Process Qt events until asynchronous persistence makes an assertion observable."""
+    elapsed = 0
+    while elapsed < timeout_ms:
+        runtime.application.processEvents()
+        if predicate():
+            return True
+        QTest.qWait(50)
+        elapsed += 50
+    return bool(predicate())
 
 
 def make_selected_runtime(tmp_path: Path) -> ApplicationRuntime:
@@ -38,6 +54,60 @@ def make_selected_runtime(tmp_path: Path) -> ApplicationRuntime:
     return runtime
 
 
+def test_new_patient_dialog_opens_with_name_ready_for_typing(tmp_path: Path) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    try:
+        dialog = NewPatientDialog()
+        dialog.show()
+        assert wait_for(lambda: dialog.isActiveWindow(), runtime)
+
+        assert runtime.application.activeWindow() is dialog
+        assert dialog.name.hasFocus()
+        assert dialog.focusWidget() is dialog.name
+        QTest.keyClicks(dialog.name, "Milo")
+        assert dialog.name.text() == "Milo"
+    finally:
+        runtime.shutdown()
+
+
+def test_new_patient_care_mode_defaults_to_last_successful_choice(tmp_path: Path) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    try:
+        panel = runtime.window.patient_panel
+        assert panel._preferred_new_patient_care_mode() is CareMode.ICU
+
+        panel._remember_new_patient_care_mode(CareMode.ER)
+
+        assert panel._preferred_new_patient_care_mode() is CareMode.ER
+        dialog = NewPatientDialog(initial_care_mode=panel._preferred_new_patient_care_mode())
+        assert CareMode(str(dialog.care_mode.currentData())) is CareMode.ER
+        dialog.close()
+        assert ConfigManager(tmp_path / "config.json").load().user_preferences[
+            "last_new_patient_care_mode"
+        ] == CareMode.ER.value
+    finally:
+        runtime.shutdown()
+
+
+def test_census_sort_choice_is_remembered_across_restarts(tmp_path: Path) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    try:
+        panel = runtime.window.patient_panel
+        assert panel.current_sort() is SearchSort.MANUAL
+        panel.sort_mode.setCurrentIndex(panel.sort_mode.findData(SearchSort.ACUITY))
+        assert ConfigManager(tmp_path / "config.json").load().user_preferences[
+            "census_sort_mode"
+        ] == SearchSort.ACUITY.value
+    finally:
+        runtime.shutdown()
+
+    restarted = create_runtime(["icu-patient-tracker"], tmp_path / "config.json")
+    try:
+        assert restarted.window.patient_panel.current_sort() is SearchSort.ACUITY
+    finally:
+        restarted.shutdown()
+
+
 def test_patient_model_preserves_uuid_selection_after_update(tmp_path: Path) -> None:
     runtime = make_selected_runtime(tmp_path)
     try:
@@ -52,6 +122,69 @@ def test_patient_model_preserves_uuid_selection_after_update(tmp_path: Path) -> 
         assert (
             runtime.controller.change_patient_status(first_patient.id, AdmissionStatus.DISCHARGED)
             is not None
+        )
+    finally:
+        runtime.shutdown()
+
+
+def test_patient_right_click_menu_selects_row_and_exposes_quick_actions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    try:
+        panel = runtime.window.patient_panel
+        assert panel.create_patient(mrn="A2", name="Milo", species="Feline")
+        first = runtime.controller.services.patients.get_by_mrn("A1")
+        second = runtime.controller.services.patients.get_by_mrn("A2")
+        panel.list_view.setCurrentIndex(panel.model.index_for(first.id))
+        panel._select(panel.model.index_for(first.id))
+
+        runtime.window.show()
+        runtime.application.processEvents()
+        second_index = panel.model.index_for(second.id)
+        position = panel.list_view.visualRect(second_index).center()
+        panel._show_patient_context_menu(position)
+        runtime.application.processEvents()
+        panel.patient_menu.close()
+
+        assert runtime.controller.context.patient_id == second.id
+        assert [action.text() for action in panel.patient_menu.actions() if action.text()] == [
+            "Add Problem…",
+            "Add Task…",
+            "Add Diagnostic…",
+            "Open",
+            "New Hospital Day…",
+            "Change Ward / Status",
+            "Care Mode",
+            "Copy",
+            "Change Name…",
+            "Change MRN…",
+            "Edit Patient Details…",
+            "Archive",
+            "Delete Permanently…",
+        ]
+
+        answers = iter((("Milo Renamed", True), ("654321", True)))
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: next(answers))
+        panel.change_name_action.trigger()
+        panel.change_mrn_action.trigger()
+        updated = runtime.controller.services.patients.get(second.id)
+        assert updated.name == "Milo Renamed"
+        assert updated.mrn == "654321"
+
+        panel.care_mode_actions[CareMode.ER].trigger()
+        assert runtime.controller.services.patients.get(second.id).care_mode is CareMode.ER
+        assert panel.care_mode_button.text() == "Mode: ER"
+        panel.care_mode_button.click()
+        assert runtime.controller.services.patients.get(second.id).care_mode is CareMode.HOSPITALIST
+        assert panel.care_mode_button.text() == "Mode: HOSPITALIST"
+        panel.care_mode_button.click()
+        assert runtime.controller.services.patients.get(second.id).care_mode is CareMode.ICU
+
+        panel.status_actions[AdmissionStatus.DISCHARGED].trigger()
+        assert (
+            runtime.controller.services.patients.get(second.id).admission_status
+            is AdmissionStatus.DISCHARGED
         )
     finally:
         runtime.shutdown()
@@ -348,6 +481,76 @@ def test_problem_task_and_device_panels_mutate_stable_records(tmp_path: Path, mo
         runtime.shutdown()
 
 
+def test_instrumentation_choices_ask_only_for_applicable_fields(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    prompts: list[str] = []
+
+    # Device details are collected on one form; record which fields the real form
+    # shows (a field is shown only when it was added to the dialog), then fill them.
+    def answer_form(dialog: DeviceEntryDialog) -> QDialog.DialogCode:
+        shown = {
+            "Size:": dialog.size_input,
+            "Side:": dialog.left,
+            "Location:": dialog.location_input,
+        }
+        prompts.extend(name for name, widget in shown.items() if widget.parentWidget())
+        prompts.append("Date placed (MM-DD):")
+        dialog.size_input.setText("8 Fr")
+        dialog.left.setChecked(True)
+        dialog.location_input.setText("Right abdomen")
+        dialog.placed_input.setText("09-08")
+        dialog._submit()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(DeviceEntryDialog, "exec", answer_form)
+    try:
+        panel = runtime.window.workspace.instrumentation
+        expected_choices = {
+            "U-cath",
+            "Fecal foley",
+            "Jugular line",
+            "Long line",
+            "NG tube",
+            "Esophagostomy tube",
+        }
+        assert expected_choices <= panel.checkboxes.keys()
+        assert "Central line (saphenous)" not in panel.checkboxes
+
+        panel.checkboxes["U-cath"].click()
+        assert prompts == ["Size:", "Date placed (MM-DD):"]
+        urinary = runtime.controller.devices()[0]
+        assert urinary.device_type is DeviceType.URINARY_CATHETER
+        assert urinary.anatomical_location == "U-cath"
+        assert urinary.placed_at.strftime("%m-%d") == "09-08"
+
+        prompts.clear()
+        panel.checkboxes["Drain"].click()
+        assert prompts == ["Location:", "Date placed (MM-DD):"]
+
+        prompts.clear()
+        panel.checkboxes["Long line"].click()
+        assert prompts == ["Size:", "Side:", "Date placed (MM-DD):"]
+        long_line = next(
+            device
+            for device in runtime.controller.devices()
+            if device.device_type is DeviceType.LONG_LINE
+        )
+        assert long_line.anatomical_location == "Left"
+
+        prompts.clear()
+        panel.checkboxes["Jugular line"].click()
+        jugular = next(
+            device
+            for device in runtime.controller.devices()
+            if device.device_type is DeviceType.CENTRAL_VENOUS_CATHETER
+        )
+        assert jugular.anatomical_location == "Left jugular"
+    finally:
+        runtime.shutdown()
+
+
 def test_problem_panel_forward_workflow_preserves_earlier_day(tmp_path: Path) -> None:
     runtime = make_selected_runtime(tmp_path)
     try:
@@ -453,14 +656,14 @@ def test_numbered_problem_editor_reorders_details_forward_and_refreshes_soap(
         assert stored[0].description == "MAP now 75"
         assert stored[1].description == "PCV stable at 24%\nRecheck tomorrow"
         summary.refresh_running_problems(force=True)
-        assert summary.running_problems.toPlainText().startswith("1. Hypotension")
+        assert summary.running_problems.toPlainText().startswith("• Hypotension")
 
         soap = runtime.window.workspace.soap
         soap.refresh(force=True)
         soap.refresh_mapped(("problem_list",))
         markdown = soap.markdown.toPlainText()
-        assert "1. Hypotension\n   - MAP now 75" in markdown
-        assert "2. Anemia\n   - PCV stable at 24%\n   - Recheck tomorrow" in markdown
+        assert "- Hypotension\n   - MAP now 75" in markdown
+        assert "- Anemia\n   - PCV stable at 24%\n   - Recheck tomorrow" in markdown
     finally:
         runtime.shutdown()
 
@@ -477,19 +680,19 @@ def test_patient_one_liner_and_problem_list_sync_bidirectionally_with_soap(
 
         summary.one_line_summary.setPlainText("Stable after surgery")
         assert summary.save()
-        assert "**One Liner:** Stable after surgery" in soap.markdown.toPlainText()
+        assert "**One-Liner:** Stable after surgery" in soap.markdown.toPlainText()
 
         summary.running_problems.setPlainText("1. Anemia\n2. Hypotension")
         assert summary.apply_problem_list()
-        assert "1. Anemia" in soap.markdown.toPlainText()
-        assert "2. Hypotension" in soap.markdown.toPlainText()
+        assert "- Anemia" in soap.markdown.toPlainText()
+        assert "- Hypotension" in soap.markdown.toPlainText()
 
         edited = (
             soap.markdown.toPlainText()
-            .replace("**One Liner:** Stable after surgery", "**One Liner:** Improving")
+            .replace("**One-Liner:** Stable after surgery", "**One-Liner:** Improving")
             .replace(
-                "1. Anemia\n2. Hypotension",
-                "1. Hypotension\n2. Respiratory concern",
+                "- Anemia\n- Hypotension",
+                "- Hypotension\n- Respiratory concern",
             )
         )
         soap.markdown.setPlainText(edited)
@@ -500,8 +703,8 @@ def test_patient_one_liner_and_problem_list_sync_bidirectionally_with_soap(
             "Respiratory concern",
         ]
         assert summary.one_line_summary.toPlainText() == "Improving"
-        assert "1. Hypotension" in summary.running_problems.toPlainText()
-        assert "2. Respiratory concern" in summary.running_problems.toPlainText()
+        assert "• Hypotension" in summary.running_problems.toPlainText()
+        assert "• Respiratory concern" in summary.running_problems.toPlainText()
     finally:
         runtime.shutdown()
 
@@ -521,12 +724,14 @@ def test_patient_problem_text_autosaves_numbered_details_directly_into_soap(
             "1. Anemia\n   - PCV 22%; regenerative\n2. Hypotension\n   • Fluid responsive"
         )
 
-        QTest.qWait(1_200)
-        runtime.application.processEvents()
+        assert wait_for(
+            lambda: "- Anemia\n   - PCV 22%; regenerative" in soap.markdown.toPlainText(),
+            runtime,
+        )
 
         markdown = soap.markdown.toPlainText()
-        assert "1. Anemia\n   - PCV 22%; regenerative" in markdown
-        assert "2. Hypotension\n   - Fluid responsive" in markdown
+        assert "- Anemia\n   - PCV 22%; regenerative" in markdown
+        assert "- Hypotension\n   - Fluid responsive" in markdown
         stored = runtime.controller.problems()
         assert [(problem.title, problem.description) for problem in stored] == [
             ("Anemia", "PCV 22%; regenerative"),
@@ -534,11 +739,13 @@ def test_patient_problem_text_autosaves_numbered_details_directly_into_soap(
         ]
 
         editor.setPlainText("1. Hypotension\n   - MAP stable")
-        QTest.qWait(1_200)
-        runtime.application.processEvents()
+        assert wait_for(
+            lambda: "- Hypotension\n   - MAP stable" in soap.markdown.toPlainText(),
+            runtime,
+        )
         assert [problem.title for problem in runtime.controller.problems()] == ["Hypotension"]
         markdown = soap.markdown.toPlainText()
-        assert "1. Hypotension\n   - MAP stable" in markdown
+        assert "- Hypotension\n   - MAP stable" in markdown
         assert "Anemia" not in markdown
     finally:
         runtime.shutdown()
@@ -557,7 +764,7 @@ def test_free_text_devices_sync_bidirectionally_with_soap_instrumentation(
         devices.editor.setPlainText("Foley catheter — placed 8/3\nNG tube — left nare")
         assert devices.save()
         markdown = soap.markdown.toPlainText()
-        assert "**instrumentation:**\n- Foley catheter — placed 8/3" in markdown
+        assert "### Instrumentation\n- Foley catheter — placed 8/3" in markdown
         assert "- NG tube — left nare" in markdown
 
         edited = markdown.replace(
@@ -611,17 +818,14 @@ def test_autosave_preserves_cursor_selection_and_focus_across_text_editors(
             assert saved_cursor.selectionStart() == 3
             assert saved_cursor.selectionEnd() == 11
 
+        # The day label is no longer shown, so it cannot take focus; autosave must
+        # still keep its value.
         label = window.workspace.charting.label
+        assert label.isHidden()
         label.setText("Bella Autosave")
-        label.setFocus()
-        label.setSelection(2, 6)
         assert runtime.controller.flush_pending()
         runtime.application.processEvents()
-        if window.isActiveWindow() and label.isVisible():
-            assert label.hasFocus()
         assert label.text() == "Bella Autosave"
-        assert label.selectionStart() == 2
-        assert label.selectedText() == "lla Au"
     finally:
         runtime.shutdown()
 
@@ -637,14 +841,13 @@ def test_soap_cursor_does_not_jump_when_typing_pauses_for_autosave(
         editor = window.workspace.soap.markdown
         editor.setFocus()
         cursor = editor.textCursor()
-        cursor.setPosition(editor.toPlainText().find("**One Liner:**") + len("**One Liner:** "))
+        cursor.setPosition(editor.toPlainText().find("**One-Liner:**") + len("**One-Liner:** "))
         editor.setTextCursor(cursor)
         QTest.keyClicks(editor, "Patient remains stable")
         expected_position = editor.textCursor().position()
         expected_scroll = editor.verticalScrollBar().value()
 
-        QTest.qWait(1_200)
-        runtime.application.processEvents()
+        assert wait_for(lambda: not runtime.controller.has_pending_editor("soap"), runtime)
 
         assert editor.hasFocus()
         assert editor.textCursor().position() == expected_position
@@ -664,6 +867,7 @@ def test_task_panel_parses_routes_and_persists_category_preferences(tmp_path: Pa
         task = tasks[0]
         assert task.category is TaskCategory.POCUS
         assert task.priority is ClinicalPriority.CRITICAL
+        assert task.title == "POCUS lung scan"
         assert task.bucket is TaskBucket.OVERNIGHT
         assert not task.carry_forward
         assert task.reminder is not None
@@ -673,14 +877,20 @@ def test_task_panel_parses_routes_and_persists_category_preferences(tmp_path: Pa
 
         assert panel.add_task("Call owner", TaskCategory.CLINICAL)
         assert panel.add_task("CBC", TaskCategory.DIAGNOSTIC)
+        # Housekeeping goes to the General pile, not the selected patient's day.
         assert panel.add_task("Round off", TaskCategory.HOUSEKEEPING)
-        assert panel.model.rowCount() == 4
-        panel.category_toggles[TaskCategory.DIAGNOSTIC].setChecked(False)
         assert panel.model.rowCount() == 3
+        assert [t.title for t in runtime.controller.services.general_tasks.list()] == [
+            "Round off"
+        ]
+        panel.category_toggles[TaskCategory.DIAGNOSTIC].setChecked(False)
+        assert panel.model.rowCount() == 2
         panel.category_toggles[TaskCategory.DIAGNOSTIC].setChecked(True)
-        assert panel.model.rowCount() == 4
+        assert panel.model.rowCount() == 3
 
+        # "Hide completed" is stored per category; the legacy alias controls To Do only.
         panel.hide_completed.setChecked(False)
+        panel.hide_completed_by_category[TaskCategory.POCUS].setChecked(False)
         assert not panel.hide_completed.isChecked()
         assert all(toggle.isChecked() for toggle in panel.category_toggles.values())
 
@@ -689,7 +899,7 @@ def test_task_panel_parses_routes_and_persists_category_preferences(tmp_path: Pa
         preferences = config.user_preferences["task_hide_completed"]
         assert isinstance(preferences, dict)
         assert preferences[TaskCategory.CLINICAL.value] is False
-        assert preferences.get(TaskCategory.POCUS.value, True) is True
+        assert preferences[TaskCategory.POCUS.value] is False
     finally:
         runtime.shutdown()
 
@@ -722,6 +932,29 @@ def test_charting_diagnostic_results_are_editable_and_complete_on_save(
         runtime.shutdown()
 
 
+def test_completed_diagnostic_stays_synchronized_in_charting_and_soap(
+    tmp_path: Path,
+) -> None:
+    runtime = make_selected_runtime(tmp_path)
+    try:
+        workspace = runtime.window.workspace
+        workspace.soap.refresh(force=True)
+        task = runtime.controller.add_task("CBC", category=TaskCategory.DIAGNOSTIC)
+        assert task is not None
+        runtime.application.processEvents()
+        assert "- [ ] CBC" in workspace.soap.markdown.toPlainText()
+
+        assert runtime.controller.toggle_task(task) is not None
+        runtime.application.processEvents()
+
+        assert "- [x] CBC" in workspace.charting.diagnostics.toPlainText()
+        assert "- [x] CBC" in workspace.charting.diagnostic_summary.toPlainText()
+        assert "- CBC" in workspace.soap.markdown.toPlainText()
+        assert "- [x] CBC" not in workspace.soap.markdown.toPlainText()
+    finally:
+        runtime.shutdown()
+
+
 def test_targeted_soap_refresh_preserves_unrelated_editor_sections(tmp_path: Path) -> None:
     runtime = make_selected_runtime(tmp_path)
     try:
@@ -731,8 +964,8 @@ def test_targeted_soap_refresh_preserves_unrelated_editor_sections(tmp_path: Pat
         soap = workspace.soap
         assert soap.save()
         custom = soap.markdown.toPlainText().replace(
-            "## **Recommendations**",
-            "Custom unrelated note\n\n## **Recommendations**",
+            "## PM",
+            "## PM\n\nCustom unrelated note",
         )
         soap.markdown.setPlainText(custom)
         assert runtime.controller.flush_pending()
@@ -740,7 +973,7 @@ def test_targeted_soap_refresh_preserves_unrelated_editor_sections(tmp_path: Pat
         refreshed = soap.markdown.toPlainText()
         assert "Normal examination" in refreshed
         assert "Custom unrelated note" in refreshed
-        assert refreshed[refreshed.index("**PM:**") :] == custom[custom.index("**PM:**") :]
+        assert refreshed[refreshed.index("## PM") :] == custom[custom.index("## PM") :]
     finally:
         runtime.shutdown()
 
@@ -753,7 +986,13 @@ def test_settings_theme_applies_immediately_and_invalid_update_is_retained(
     try:
         assert runtime.controller.update_settings(theme="light") is not None
         runtime.application.processEvents()
-        assert "#f2f4f7" in runtime.application.styleSheet()
+        light_stylesheet = runtime.application.styleSheet()
+        assert "#f2f4f7" in light_stylesheet
+        assert "QTabBar::tab {" in light_stylesheet
+        assert "background-color: #dfe5eb" in light_stylesheet
+        assert "color: #263746" in light_stylesheet
+        assert "QTabBar::tab:selected" in light_stylesheet
+        assert "color: #004f91" in light_stylesheet
         before = runtime.controller.settings()
         assert runtime.controller.update_settings(backup_retention_count=0) is None
         after = runtime.controller.settings()

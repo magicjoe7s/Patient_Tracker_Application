@@ -1,93 +1,77 @@
-# Automatic sync with Supabase
+# Account-based synchronization with Supabase
 
-## Version 0.1.5 compatibility update
+## Version 0.1.6 compatibility update
 
-Before updated clients synchronize, apply
-[`004_optional_device_snapshot_v4.sql`](../deployment/supabase/004_optional_device_snapshot_v4.sql)
-to the configured project, then run
-[`verify_optional_device_snapshot_v4.sql`](../deployment/supabase/verify_optional_device_snapshot_v4.sql).
-The migration adds format 4 to the existing push validator, preserving deployed
-formats 1–3, authorization, grants, conflict handling, and replay protection.
-It aborts if it cannot recognize the existing validator; do not replace the
-production function wholesale with an older version.
+Version 0.1.6 writes patient sync format 5 (the format 3 layout with optional device placement
+dates). Before anyone installs 0.1.6, apply
+[`007_patient_snapshot_v5.sql`](../deployment/supabase/007_patient_snapshot_v5.sql) to the
+configured project, then run
+[`verify_patient_snapshot_v5.sql`](../deployment/supabase/verify_patient_snapshot_v5.sql).
+Like the 0.1.5 update, it only adds format 5 to the existing push validator and aborts if it
+cannot recognize that validator.
 
-Install compatible 0.1.5 clients on both Mac and Windows before syncing the new
-records. Their released-format reader accepts versions 1 and 4. Development
-formats 2 and 3 are not relabeled or silently discarded. See the
-[Mac quick start](MacQuickStart.md) for installation and update steps.
+Version 0.1.6 reads formats 1–5, so it accepts records written by 0.1.5 (format 4) and by
+development builds (formats 2–3). Version 0.1.5 cannot read format 5: update every Mac and
+Windows install to 0.1.6 before syncing new records.
 
-The configured project is `vykqrhuqohmpxstudtto`. The application includes its
-public URL, publishable key, workspace ID and the four registered device IDs.
-These are public routing identifiers, not privileged database credentials.
+The desktop app contains only the Supabase project URL and publishable key. Workspace, account,
+and device identities are discovered after authentication and are not compiled into the client.
 
-## Connect each computer once
+## Provision accounts
 
-1. Use the updated app on the laptop first. Click **Sync: Set up** at the bottom.
-2. Select **Laptop**, enter the tracker Auth email/password you created, and click
-   **Connect and remember login**. This starts uploading the local patient records.
-3. Wait for **Sync: Synced** before setting up the other computers.
-4. On the work computer, desktop, and ER computer, install the same updated app, choose the
-   matching device name and sign in with the same tracker account.
+Tracker accounts are invite-only. In **Supabase Dashboard → Authentication → Sign In / Providers**,
+turn off **Allow new users to sign up** and keep email confirmation enabled. Invite users from
+**Authentication → Users → Add user → Send invitation**. Never put a secret or service-role key in
+the desktop application.
 
-You do not need to configure SQL or paste Supabase keys on each computer.
-Use a separate local app database on each machine. Do not copy the laptop's paired
-SQLite database, sync connection file or credential store to another machine.
-Starting with an empty database on the other computers lets sync download the
-laptop's records. Existing independent records are preserved; matching patient
-IDs with different contents may require conflict review. Different IDs are not
-silently merged based on name or MRN.
+Each invited account receives one private workspace the first time it signs in. Workspaces are not
+shared in this release. An installation generates a random device ID and enrolls itself after a
+successful sign-in; the user no longer selects Laptop, Work computer, Desktop, or another
+pre-registered profile. An account can have up to ten active devices.
 
-The tracker login is separate from the Supabase dashboard login. Windows
-Credential Manager stores a refresh token on each computer; the app does not save
-the password in configuration, logs or its database. Access tokens refresh in the
-background. **Forget login on this computer** removes its local saved session.
+## Connect a computer
+
+1. Open the app and enter the invited tracker account email and password.
+2. If local patient records already exist, choose **Yes** to associate and upload them or **No** to
+   archive the local profile and restart with an empty database. The archive is retained under the
+   app data directory's `archived-profiles` folder.
+3. Wait for **Sync: Synced** before editing the same patient on another computer.
+4. On another computer, install the app and sign in with the same account. Its empty local database
+   downloads that account's records automatically.
+
+One computer is bound to one account. To use a different account, archive/reset its local profile
+first; this prevents records from different accounts being mixed. The remembered refresh token is
+stored in Windows Credential Manager or macOS Keychain. A remembered account can use its local
+cache offline. Explicit sign-out removes the token and locks the clinical workspace until the same
+account signs in again. This is an application lock, not database encryption.
+
+## Device management
+
+Open the sync status and choose **Manage account devices** to review device labels and last-seen
+times or revoke a computer. Revocation blocks future cloud requests immediately. It cannot erase
+records already cached on a lost computer, so operating-system login controls and full-disk
+encryption remain required.
 
 ## Everyday behavior
 
-The app opens from local SQLite without waiting for a network connection. After
-saving, it schedules a background sync after 1.5 seconds; it also checks for
-remote changes every 15 seconds while running, including when minimized to tray.
-Timing depends on connectivity and pending local edits. **Sync now** requests an
-immediate check. **Pause syncing** keeps edits local until resumed.
+The app remains local-first. Saved changes enter a durable outbox, startup and scheduled sync run
+in the background, **Sync now** requests an immediate exchange, and shutdown attempts one final
+complete sync. Network failures leave local work queued. Concurrent edits to one patient require
+explicit whole-patient conflict review; there is no unsafe narrative field merge.
 
-Changes and deletions remain queued offline and survive restart. Only changed
-patients are uploaded, with their complete patient/day/notes/tasks/SOAP graph.
-An immutable operation ID makes a lost response safe to retry. Network requests
-run on a worker thread; SQLite reconciliation and view refresh run on the GUI
-thread after pending edits have saved.
+## Deployment
 
-If two devices change the same patient before syncing, neither version silently
-wins. Click the sync status and **Review conflicts** to compare readable versions.
-Choose the complete local or server version; this is patient-level conflict
-resolution, not automatic field merging. Both versions are retained in local
-conflict history. Further edits can cause another review.
+Apply the SQL files in numeric order. `006_account_sync.sql` is additive: it preserves existing
+workspaces, devices, clinical entities, receipts, and the existing push/pull RPC signatures while
+adding account bootstrap, device listing, device revocation, timestamps, and the ten-device limit.
+Run `verify_account_sync.sql` in a non-production verification session; it rolls back its fabricated
+accounts and devices.
 
-A patient snapshot above approximately 900 KB is kept locally and requires
-attention rather than being partially uploaded. Unknown formats and invalid
-server responses stop reconciliation without advancing the download cursor.
-Sync is separate from the existing local backup system. A database restore or
-server rollback may require pairing/cursor repair; automatic re-pairing is not
-implemented.
+The legacy owner's membership continues to point at the existing workspace. Updated legacy clients
+recover their existing device and workspace IDs from local SQLite and reuse the known credential
+entry. A successful account sign-in then rewrites connection metadata to version 2 without reseeding
+or resetting the pull cursor.
 
-## Deployed migrations and verification (2026-09-07)
-
-- `001_sync.sql`: private RLS tables, atomic version-checked push, idempotent
-  receipts, ordered paginated pull, membership and device authorization.
-- `002_authorize_owner.sql`: the owner and original three devices were authorized with
-  explicit user approval. Authenticated users can execute RPCs only; functions
-  still check the registered account/device. Anonymous access remains revoked.
-- `authorize_er_device.sql`: adds the separately identified ER computer without
-  changing or revoking the original three device registrations.
-- `003_clinical_sync.sql`: adds the versioned patient snapshot type while preserving
-  those access restrictions. Applied successfully to the live project.
-- `verify_clinical_sync.sql`: passed in live PostgreSQL using fabricated records
-  inside a rolled-back transaction. Tests three device identities, retries,
-  stale-write conflicts, batch rollback, deletion, pagination and access denial.
-
-Local tests additionally exercise complete domain snapshots, separate SQLite
-files for multiple devices, offline edits, lost responses, conflict resolution,
-deletions, credential refresh and background-thread callbacks.
-These tests do not claim three physical computers or the owner's authenticated
-HTTPS login have been tested. The final live sign-in requires the owner to enter
-the tracker password in the app. No actual patient data was uploaded during the
-SQL verification. No paid infrastructure was added.
+Sync and local backups remain separate. A database restore or server rollback can still require
+deliberate cursor repair. Deployment must comply with hospital privacy, security, retention, backup,
+and vendor-approval policies.

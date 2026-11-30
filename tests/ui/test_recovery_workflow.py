@@ -59,10 +59,12 @@ def test_interrupted_charting_draft_loads_unsaved_and_saves_only_after_review(
 
         assert charting.assessment.toPlainText() == "Unsaved overnight change"
         assert second_runtime.controller.context.is_dirty
+        assert not second_runtime.autosave.is_active
         selected = second_runtime.controller.selected_day()
         assert selected is not None and selected.assessment == ""
 
         assert second_runtime.controller.flush_pending()
+        assert second_runtime.autosave.is_active
         selected = second_runtime.controller.selected_day()
         assert selected is not None and selected.assessment == "Unsaved overnight change"
         assert not recovery_path.exists()

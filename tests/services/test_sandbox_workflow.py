@@ -43,7 +43,12 @@ def test_preview_extract_and_restart_are_lossless_and_idempotent(
         "- [ ] #INPUT#\n"
     )
 
-    assert sandbox.save(patient.id, day.id, text) == text
+    # A legacy, not-yet-extracted document can still use the explicit preview API.
+    with factory() as unit:
+        legacy = unit.patients.get(patient.id)
+        legacy.hospital_days[0].update_sandbox(text)
+        unit.patients.save(legacy)
+    assert sandbox.get(patient.id, day.id) == text
     assert tasks.list_for_day(patient.id, day.id)[0].title == "Existing task"
     preview = sandbox.preview(patient.id, day.id)
 
@@ -92,7 +97,10 @@ def test_changed_sandbox_invalidates_preview_without_creating_tasks(
     tasks = TaskService(factory)
     patient = patients.create(name="Milo", species="Feline")
     day = patient.hospital_days[0]
-    sandbox.save(patient.id, day.id, "- [ ] CBC")
+    with factory() as unit:
+        legacy = unit.patients.get(patient.id)
+        legacy.hospital_days[0].update_sandbox("- [ ] CBC")
+        unit.patients.save(legacy)
     preview = sandbox.preview(patient.id, day.id)
     sandbox.save(patient.id, day.id, "- [ ] Chemistry")
 
@@ -104,4 +112,4 @@ def test_changed_sandbox_invalidates_preview_without_creating_tasks(
             line_numbers=(1,),
         )
 
-    assert tasks.list_for_day(patient.id, day.id) == ()
+    assert [task.title for task in tasks.list_for_day(patient.id, day.id)] == ["Chemistry"]

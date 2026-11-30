@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from icu_patient_tracker.domain.enums import ClinicalPriority, ProblemStatus
 from icu_patient_tracker.domain.exceptions import DomainError, EntityNotFoundError
 from icu_patient_tracker.domain.hospital_day import HospitalDay
+from icu_patient_tracker.domain.patient import Patient
 from icu_patient_tracker.domain.problem import Problem
+from icu_patient_tracker.domain.problem_review import review_available
 from icu_patient_tracker.persistence.exceptions import PersistenceError
 from icu_patient_tracker.services.common import ServiceBase
 from icu_patient_tracker.services.events import ProblemChanged
@@ -119,6 +121,7 @@ class ProblemService(ServiceBase):
         day_id: UUID,
         problem_id: UUID,
         *,
+        confirm_review: bool = False,
         title: str | None = None,
         description: str | None = None,
         priority: ClinicalPriority | None = None,
@@ -141,6 +144,7 @@ class ProblemService(ServiceBase):
                 notes=notes,
             ),
             lambda _problem: True,
+            confirm_review=confirm_review,
         )
 
     def change_status(
@@ -354,11 +358,81 @@ class ProblemService(ServiceBase):
                     for problem in tuple(day.problem_list.problems):
                         if problem.lineage_id == selected.lineage_id:
                             removed.append(day.problem_list.remove(problem.id))
+                    # Notes that listed the removed problem must not keep a dangling
+                    # reference, or the whole save is rejected.
+                    valid = {problem.id for problem in day.problem_list.problems}
+                    for note in day.soap_documents:
+                        references = tuple(pid for pid in note.problem_ids if pid in valid)
+                        if references != note.problem_ids:
+                            note.set_problem_references(references)
                 unit_of_work.patients.save(patient)
         except PersistenceError as error:
             raise self._translate(error) from error
         self._publisher.publish(ProblemChanged(str(selected.lineage_id), "removed_forward"))
         return tuple(removed)
+
+    def set_relevance_reviewed(
+        self, patient_id: UUID, day_id: UUID, problem_id: UUID, reviewed: bool
+    ) -> Problem:
+        return self._mutate(
+            patient_id,
+            day_id,
+            problem_id,
+            "relevance_review",
+            lambda problem: problem.set_relevance_reviewed(reviewed),
+        )
+
+    def undo_review(
+        self,
+        patient_id: UUID,
+        day_id: UUID,
+        before: tuple[Problem, ...],
+        after: tuple[Problem, ...],
+    ) -> tuple[Problem, ...]:
+        """Atomically restore a review action, rejecting intervening clinical changes."""
+        if not before or len(before) != len(after):
+            raise InvalidOperationError("No review action is available to undo.")
+        try:
+            with self._unit_of_work_factory() as unit_of_work:
+                patient = self._patient(unit_of_work, patient_id)
+                day = self._day(patient, day_id)
+                selected = day.problem_list.get(before[0].id)
+                self._validate_review(patient, day, selected)
+                current = tuple(
+                    p for d in patient.hospital_days if d.day_number >= day.day_number
+                    for p in d.problem_list.problems if p.lineage_id == selected.lineage_id
+                )
+                if current != after or any(
+                    (old.id, old.patient_id, old.hospital_day_id, old.lineage_id)
+                    != (new.id, patient_id, new.hospital_day_id, selected.lineage_id)
+                    for old, new in zip(before, after, strict=True)
+                ):
+                    raise InvalidOperationError(
+                        "The problem changed after review. "
+                        "Reopen the review to check its current state."
+                    )
+                for problem, old, new in zip(current, before, after, strict=True):
+                    if old == new:
+                        continue
+                    problem.update_details(title=old.title, description=old.description)
+                    problem.status = old.status
+                    problem.resolved_at = old.resolved_at
+                    problem.relevance_reviewed_at = old.relevance_reviewed_at
+                    problem.updated_at = datetime.now(UTC)
+                unit_of_work.patients.save(patient)
+        except DomainError as error:
+            raise InvalidOperationError(str(error)) from error
+        except PersistenceError as error:
+            raise self._translate(error) from error
+        self._publisher.publish(ProblemChanged(str(selected.lineage_id), "review_undone"))
+        return current
+
+    @staticmethod
+    def _validate_review(patient: Patient, day: HospitalDay, problem: Problem) -> None:
+        if not review_available(patient, day) or problem.source_problem_id is None:
+            raise InvalidOperationError(
+                "Review is only available for carried ICU problems on eligible days."
+            )
 
     def _mutate(
         self,
@@ -375,6 +449,8 @@ class ProblemService(ServiceBase):
                     problem = self._day(patient, day_id).problem_list.get(problem_id)
                 except EntityNotFoundError as error:
                     raise ResourceNotFoundError(f"Problem {problem_id} was not found.") from error
+                if operation == "relevance_review":
+                    self._validate_review(patient, self._day(patient, day_id), problem)
                 action(problem)
                 unit_of_work.patients.save(patient)
         except DomainError as error:
@@ -392,6 +468,8 @@ class ProblemService(ServiceBase):
         operation: str,
         action: Callable[[Problem], None],
         eligible: Callable[[Problem], bool],
+        *,
+        confirm_review: bool = False,
     ) -> tuple[Problem, ...]:
         try:
             with self._unit_of_work_factory() as unit_of_work:
@@ -401,6 +479,8 @@ class ProblemService(ServiceBase):
                     selected = selected_day.problem_list.get(problem_id)
                 except EntityNotFoundError as error:
                     raise ResourceNotFoundError(f"Problem {problem_id} was not found.") from error
+                if confirm_review:
+                    self._validate_review(patient, selected_day, selected)
                 affected = tuple(
                     problem
                     for day in patient.hospital_days
@@ -412,6 +492,8 @@ class ProblemService(ServiceBase):
                     raise InvalidOperationError("No eligible problem occurrences were found.")
                 for problem in affected:
                     action(problem)
+                if confirm_review:
+                    selected.set_relevance_reviewed(True)
                 unit_of_work.patients.save(patient)
         except DomainError as error:
             raise InvalidOperationError(str(error)) from error

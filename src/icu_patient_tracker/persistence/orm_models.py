@@ -26,6 +26,7 @@ from sqlalchemy.types import TypeDecorator
 from icu_patient_tracker.domain.enums import (
     Acuity,
     AdmissionStatus,
+    CareMode,
     ClinicalPriority,
     CodeStatus,
     DeviceStatus,
@@ -36,6 +37,9 @@ from icu_patient_tracker.domain.enums import (
     ReminderScheduleType,
     ReminderStatus,
     ReproductiveStatus,
+    RoundNoteStatus,
+    RoundPromotionType,
+    RoundShiftType,
     Sex,
     SOAPDocumentType,
     SOAPUpdateType,
@@ -107,6 +111,9 @@ class PatientRecord(SyncTrackedRecord, Base):
     acuity: Mapped[Acuity] = mapped_column(
         Enum(Acuity, native_enum=False, values_callable=enum_values), nullable=False
     )
+    care_mode: Mapped[CareMode] = mapped_column(
+        Enum(CareMode, native_enum=False, values_callable=enum_values), nullable=False
+    )
     admission_status: Mapped[AdmissionStatus] = mapped_column(
         Enum(AdmissionStatus, native_enum=False, values_callable=enum_values), nullable=False
     )
@@ -118,6 +125,11 @@ class PatientRecord(SyncTrackedRecord, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         order_by="HospitalDayRecord.day_number",
+    )
+    round_reviews: Mapped[list[RoundPatientReviewRecord]] = relationship(
+        back_populates="patient",
+        cascade="all, delete-orphan",
+        order_by="RoundPatientReviewRecord.position",
     )
 
 
@@ -153,6 +165,7 @@ class HospitalDayRecord(SyncTrackedRecord, Base):
     overnight_resident: Mapped[str] = mapped_column(String(255), nullable=False)
     faculty: Mapped[str] = mapped_column(String(255), nullable=False)
     sandbox_text: Mapped[str] = mapped_column(Text, nullable=False)
+    problem_review_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     emr_uploaded: Mapped[bool] = mapped_column(Boolean, nullable=False)
     created_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
@@ -228,6 +241,7 @@ class ProblemRecord(SyncTrackedRecord, Base):
     notes: Mapped[str] = mapped_column(Text, nullable=False)
     ordering_position: Mapped[int] = mapped_column(Integer, nullable=False)
     lineage_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    relevance_reviewed_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
     source_problem_id: Mapped[UUID | None] = mapped_column(Uuid)
     occurrence_number: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
@@ -408,6 +422,7 @@ class SOAPDocumentRecord(SyncTrackedRecord, Base):
         ForeignKey("soap_documents.id", ondelete="SET NULL")
     )
     finalized_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    emr_uploaded: Mapped[bool] = mapped_column(Boolean, nullable=False)
     created_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
     hospital_day: Mapped[HospitalDayRecord] = relationship(back_populates="soap_documents")
@@ -419,6 +434,135 @@ class SOAPDocumentRecord(SyncTrackedRecord, Base):
         cascade="all, delete-orphan",
         order_by="SOAPProblemReferenceRecord.ordering_position",
     )
+
+
+class RoundPatientReviewRecord(Base):
+    __tablename__ = "round_patient_reviews"
+    __table_args__ = (
+        UniqueConstraint("patient_id", "shift_id", "segment", name="uq_round_patient_segment"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    patient_id: Mapped[UUID] = mapped_column(ForeignKey("patients.id", ondelete="CASCADE"))
+    hospital_day_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("hospital_days.id", ondelete="SET NULL")
+    )
+    shift_id: Mapped[UUID] = mapped_column(Uuid, nullable=False, index=True)
+    shift_type: Mapped[RoundShiftType] = mapped_column(
+        Enum(RoundShiftType, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    started_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    segment: Mapped[int] = mapped_column(Integer, nullable=False)
+    patient: Mapped[PatientRecord] = relationship(back_populates="round_reviews")
+    passes: Mapped[list[RoundPassRecord]] = relationship(
+        back_populates="review",
+        cascade="all, delete-orphan",
+        order_by="RoundPassRecord.reviewed_at",
+    )
+    notes: Mapped[list[RoundNoteRecord]] = relationship(
+        back_populates="review",
+        cascade="all, delete-orphan",
+        order_by="RoundNoteRecord.occurred_at",
+    )
+
+
+class RoundPassRecord(Base):
+    __tablename__ = "round_passes"
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    review_id: Mapped[UUID] = mapped_column(
+        ForeignKey("round_patient_reviews.id", ondelete="CASCADE"), nullable=False
+    )
+    reviewed_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    confirmations_json: Mapped[str] = mapped_column(Text, nullable=False)
+    review_update: Mapped[str] = mapped_column(Text, nullable=False)
+    warnings_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    next_check_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    recheck_task_id: Mapped[UUID | None] = mapped_column(Uuid)
+    published_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    review: Mapped[RoundPatientReviewRecord] = relationship(back_populates="passes")
+
+
+class RoundNoteRecord(Base):
+    __tablename__ = "round_notes"
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    review_id: Mapped[UUID] = mapped_column(
+        ForeignKey("round_patient_reviews.id", ondelete="CASCADE"), nullable=False
+    )
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    status: Mapped[RoundNoteStatus] = mapped_column(
+        Enum(RoundNoteStatus, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    review: Mapped[RoundPatientReviewRecord] = relationship(back_populates="notes")
+    promotions: Mapped[list[RoundPromotionRecord]] = relationship(
+        back_populates="note", cascade="all, delete-orphan"
+    )
+
+
+class RoundPromotionRecord(Base):
+    __tablename__ = "round_promotions"
+    __table_args__ = (
+        UniqueConstraint("note_id", "destination", "target_id", name="uq_round_promotion"),
+    )
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    note_id: Mapped[UUID] = mapped_column(
+        ForeignKey("round_notes.id", ondelete="CASCADE"), nullable=False
+    )
+    destination: Mapped[RoundPromotionType] = mapped_column(
+        Enum(RoundPromotionType, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    target_id: Mapped[UUID | None] = mapped_column(Uuid)
+    promoted_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    note: Mapped[RoundNoteRecord] = relationship(back_populates="promotions")
+
+
+class ScribeRoundsImportRecord(Base):
+    """One immutable pasted scribe document and its parsed patient rows."""
+
+    __tablename__ = "scribe_rounds_imports"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    source_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    rounds_date: Mapped[date] = mapped_column(Date, nullable=False)
+    shift_type: Mapped[RoundShiftType] = mapped_column(
+        Enum(RoundShiftType, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    shift_id: Mapped[UUID] = mapped_column(Uuid, nullable=False, index=True)
+    imported_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    entries: Mapped[list[ScribeRoundsEntryRecord]] = relationship(
+        back_populates="import_record",
+        cascade="all, delete-orphan",
+        order_by="ScribeRoundsEntryRecord.source_order",
+    )
+
+
+class ScribeRoundsEntryRecord(Base):
+    """One parsed scribe patient block, matched or retained as unresolved."""
+
+    __tablename__ = "scribe_rounds_entries"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    import_id: Mapped[UUID] = mapped_column(
+        ForeignKey("scribe_rounds_imports.id", ondelete="CASCADE"), nullable=False
+    )
+    source_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    service_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_patient_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Patient aggregates are replaced in-place during ordinary saves. These are
+    # durable audit identities rather than ownership foreign keys, so retaining the
+    # UUIDs across that replacement is intentional.
+    matched_patient_id: Mapped[UUID | None] = mapped_column(Uuid, index=True)
+    hospital_day_id: Mapped[UUID | None] = mapped_column(Uuid)
+    markdown_text: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_json: Mapped[str] = mapped_column(Text, nullable=False)
+    task_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    import_record: Mapped[ScribeRoundsImportRecord] = relationship(back_populates="entries")
 
 
 class SOAPProblemReferenceRecord(Base):
@@ -511,3 +655,22 @@ class SyncStateRecord(Base):
     last_push_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
     last_pull_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class GeneralTaskRecord(Base):
+    """Patient-independent housekeeping item kept only on this computer."""
+
+    __tablename__ = "general_tasks"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[TaskStatus] = mapped_column(
+        Enum(TaskStatus, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    priority: Mapped[ClinicalPriority] = mapped_column(
+        Enum(ClinicalPriority, native_enum=False, values_callable=enum_values), nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(AwareDateTime())
+    created_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(AwareDateTime(), nullable=False)

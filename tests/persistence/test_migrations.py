@@ -297,6 +297,59 @@ def test_emr_upload_migration_adds_false_day_owned_state(tmp_path: Path) -> None
     assert columns["emr_uploaded"].dflt_value in {"0", "false"}
 
 
+def test_care_mode_migration_defaults_patients_and_moves_icu_handoff(tmp_path: Path) -> None:
+    database_path = tmp_path / "care-mode.sqlite3"
+    manager = MigrationManager(database_path)
+    manager.upgrade("0016_scribe_rounds_imports")
+    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
+    patient_id = uuid4()
+    day_id = uuid4()
+    document_id = uuid4()
+    now = datetime.now(UTC).isoformat()
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO patients "
+                "(id, mrn, name, species, sex, reproductive_status, one_line_summary, "
+                "code_status, acuity, admission_status, active_order, created_at, updated_at, "
+                "server_version) VALUES (:id, NULL, 'Bella', 'Canine', 'unknown', 'unknown', "
+                "'', 'unknown', 'unknown', 'admitted', 0, :now, :now, 0)"
+            ),
+            {"id": patient_id.hex, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO hospital_days "
+                "(id, patient_id, calendar_date, day_number, start_at, status, acuity, "
+                "treatment_changes, physical_examination, assessment, clinical_summary, "
+                "overnight_resident, faculty, sandbox_text, emr_uploaded, created_at, updated_at, "
+                "server_version) VALUES (:id, :patient, '2026-10-01', 1, :now, 'open', 'unknown', "
+                "'', '', '', '', '', '', '', 1, :now, :now, 0)"
+            ),
+            {"id": day_id.hex, "patient": patient_id.hex, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO soap_documents "
+                "(id, hospital_day_id, document_type, author, update_type, subjective, objective, "
+                "assessment, plan, markdown_text, status, created_at, updated_at, server_version) "
+                "VALUES (:id, :day, 'daily', 'Clinician', 'original', '', '', '', '', 'note', "
+                "'draft', :now, :now, 0)"
+            ),
+            {"id": document_id.hex, "day": day_id.hex, "now": now},
+        )
+    manager.upgrade()
+    with engine.connect() as connection:
+        assert connection.scalar(
+            text("SELECT care_mode FROM patients WHERE id=:id"), {"id": patient_id.hex}
+        ) == "icu"
+        assert connection.scalar(
+            text("SELECT emr_uploaded FROM soap_documents WHERE id=:id"),
+            {"id": document_id.hex},
+        ) == 1
+    engine.dispose()
+
+
 def test_unknown_future_schema_is_rejected_before_migration(tmp_path: Path) -> None:
     database_path = tmp_path / "future.sqlite3"
     manager = MigrationManager(database_path)

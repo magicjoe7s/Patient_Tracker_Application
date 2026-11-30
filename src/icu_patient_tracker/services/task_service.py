@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,7 +17,9 @@ from icu_patient_tracker.domain.enums import (
     TaskStatus,
 )
 from icu_patient_tracker.domain.exceptions import DomainError
+from icu_patient_tracker.domain.general_task import GENERAL_ID
 from icu_patient_tracker.domain.hospital_day import HospitalDay
+from icu_patient_tracker.domain.patient import Patient
 from icu_patient_tracker.domain.reminder import Reminder
 from icu_patient_tracker.domain.task import Task
 from icu_patient_tracker.persistence.exceptions import PersistenceError
@@ -26,7 +27,84 @@ from icu_patient_tracker.services.common import ServiceBase
 from icu_patient_tracker.services.events import TaskChanged
 from icu_patient_tracker.services.exceptions import InvalidOperationError
 from icu_patient_tracker.utils.diagnostic_text import DiagnosticTextEntry
+from icu_patient_tracker.utils.sandbox_tasks import set_sandbox_checkbox
 from icu_patient_tracker.utils.task_input import parse_task_input
+
+
+def reconcile_diagnostic_entries(
+    patient: Patient,
+    selected_day: HospitalDay,
+    entries: tuple[DiagnosticTextEntry, ...],
+) -> tuple[Task, ...]:
+    """Reconcile diagnostic checklist entries across this and later occurrences."""
+    existing = {
+        task.title.strip().casefold(): task
+        for task in selected_day.tasks
+        if task.category is TaskCategory.DIAGNOSTIC
+        and task.status is not TaskStatus.CANCELLED
+    }
+    retained_lineages: set[UUID] = set()
+    for entry in entries:
+        task = existing.get(entry.title.casefold())
+        if task is None:
+            task = Task(
+                patient.id,
+                selected_day.id,
+                entry.title,
+                category=TaskCategory.DIAGNOSTIC,
+                bucket=TaskBucket.DIAGNOSTIC,
+            )
+            selected_day.add_task(task)
+        retained_lineages.add(task.lineage_id)
+        occurrences = tuple(
+            occurrence
+            for day in patient.hospital_days
+            if day.day_number >= selected_day.day_number
+            for occurrence in day.tasks
+            if occurrence.lineage_id == task.lineage_id
+        )
+        for occurrence in occurrences:
+            if entry.result:
+                if occurrence.diagnostic_result is None:
+                    occurrence.attach_diagnostic_result(
+                        DiagnosticResult(
+                            patient.id,
+                            occurrence.hospital_day_id,
+                            occurrence.id,
+                            entry.result,
+                        )
+                    )
+                else:
+                    occurrence.diagnostic_result.update(entry.result)
+            if entry.completed and occurrence.status in {
+                TaskStatus.PENDING,
+                TaskStatus.IN_PROGRESS,
+                TaskStatus.DEFERRED,
+            }:
+                occurrence.complete()
+            elif not entry.completed and occurrence.status in {
+                TaskStatus.COMPLETED,
+                TaskStatus.CANCELLED,
+                TaskStatus.DEFERRED,
+            }:
+                occurrence.reopen()
+    removed_lineages = {
+        task.lineage_id
+        for task in existing.values()
+        if task.lineage_id not in retained_lineages
+    }
+    for day in patient.hospital_days:
+        if day.day_number < selected_day.day_number:
+            continue
+        for task in tuple(day.tasks):
+            if task.lineage_id in removed_lineages:
+                day.remove_task(task.id)
+    return tuple(
+        task
+        for task in selected_day.tasks
+        if task.category is TaskCategory.DIAGNOSTIC
+        and task.status is not TaskStatus.CANCELLED
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +202,7 @@ class TaskService(ServiceBase):
                 else TaskBucket.TODAY
             )
         if category is TaskCategory.HOUSEKEEPING:
-            carry_forward = False
+            return self._create_general(title, description=description, priority=priority)
         task: Task
         try:
             with self._unit_of_work_factory() as unit_of_work:
@@ -151,6 +229,30 @@ class TaskService(ServiceBase):
         self._publisher.publish(TaskChanged(str(task.id), "created"))
         return task
 
+    def _create_general(
+        self, title: str, *, description: str, priority: ClinicalPriority
+    ) -> Task:
+        """Housekeeping never belongs to a patient; file it in the General pile."""
+        try:
+            task = Task(
+                GENERAL_ID,
+                GENERAL_ID,
+                title,
+                description=description,
+                priority=priority,
+                category=TaskCategory.HOUSEKEEPING,
+                carry_forward=False,
+            )
+            task.lineage_id = task.id
+            with self._unit_of_work_factory() as unit_of_work:
+                unit_of_work.general_tasks.save(task)
+        except DomainError as error:
+            raise InvalidOperationError(str(error)) from error
+        except PersistenceError as error:
+            raise self._translate(error) from error
+        self._publisher.publish(TaskChanged(str(task.id), "created"))
+        return task
+
     def replace_diagnostics_from(
         self,
         patient_id: UUID,
@@ -162,75 +264,8 @@ class TaskService(ServiceBase):
             with self._unit_of_work_factory() as unit_of_work:
                 patient = self._patient(unit_of_work, patient_id)
                 selected_day = self._day(patient, day_id)
-                existing = {
-                    task.title.strip().casefold(): task
-                    for task in selected_day.tasks
-                    if task.category is TaskCategory.DIAGNOSTIC
-                    and task.status is not TaskStatus.CANCELLED
-                }
-                retained_lineages: set[UUID] = set()
-                for entry in entries:
-                    task = existing.get(entry.title.casefold())
-                    if task is None:
-                        task = Task(
-                            patient_id,
-                            selected_day.id,
-                            entry.title,
-                            category=TaskCategory.DIAGNOSTIC,
-                            bucket=TaskBucket.DIAGNOSTIC,
-                        )
-                        selected_day.add_task(task)
-                    retained_lineages.add(task.lineage_id)
-                    occurrences = tuple(
-                        occurrence
-                        for day in patient.hospital_days
-                        if day.day_number >= selected_day.day_number
-                        for occurrence in day.tasks
-                        if occurrence.lineage_id == task.lineage_id
-                    )
-                    for occurrence in occurrences:
-                        if entry.result:
-                            if occurrence.diagnostic_result is None:
-                                occurrence.attach_diagnostic_result(
-                                    DiagnosticResult(
-                                        patient_id,
-                                        occurrence.hospital_day_id,
-                                        occurrence.id,
-                                        entry.result,
-                                    )
-                                )
-                            else:
-                                occurrence.diagnostic_result.update(entry.result)
-                        if entry.completed and occurrence.status in {
-                            TaskStatus.PENDING,
-                            TaskStatus.IN_PROGRESS,
-                            TaskStatus.DEFERRED,
-                        }:
-                            occurrence.complete()
-                        elif not entry.completed and occurrence.status in {
-                            TaskStatus.COMPLETED,
-                            TaskStatus.CANCELLED,
-                            TaskStatus.DEFERRED,
-                        }:
-                            occurrence.reopen()
-                removed_lineages = {
-                    task.lineage_id
-                    for task in existing.values()
-                    if task.lineage_id not in retained_lineages
-                }
-                for day in patient.hospital_days:
-                    if day.day_number < selected_day.day_number:
-                        continue
-                    for task in tuple(day.tasks):
-                        if task.lineage_id in removed_lineages:
-                            day.remove_task(task.id)
+                result = reconcile_diagnostic_entries(patient, selected_day, entries)
                 unit_of_work.patients.save(patient)
-                result = tuple(
-                    task
-                    for task in selected_day.tasks
-                    if task.category is TaskCategory.DIAGNOSTIC
-                    and task.status is not TaskStatus.CANCELLED
-                )
         except DomainError as error:
             raise InvalidOperationError(str(error)) from error
         except PersistenceError as error:
@@ -333,7 +368,9 @@ class TaskService(ServiceBase):
                 AdmissionStatus.TRANSFERRED,
             }
         if category is TaskCategory.HOUSEKEEPING:
-            return True
+            # Housekeeping lives in the General pile (GeneralTaskService); any copy
+            # still filed under a patient is moved there at the next startup.
+            return False
         return status is AdmissionStatus.ADMITTED
 
     def update(
@@ -493,9 +530,13 @@ class TaskService(ServiceBase):
         try:
             with self._unit_of_work_factory() as unit_of_work:
                 patient = self._patient(unit_of_work, patient_id)
-                _, task = self._task(patient, task_id)
+                day, task = self._task(patient, task_id)
                 try:
                     action(task)
+                    if operation in {"completed", "reopened"}:
+                        self._sync_sandbox_check(
+                            day, task, completed=operation == "completed"
+                        )
                 except DomainError as error:
                     raise InvalidOperationError(str(error)) from error
                 unit_of_work.patients.save(patient)
@@ -527,16 +568,12 @@ class TaskService(ServiceBase):
                     raise InvalidOperationError("No eligible task occurrences were found.")
                 for task in affected:
                     action(task)
-                if (
-                    selected.source == "sandbox"
-                    and selected.occurrence_number == 1
-                    and operation in {"completed_forward", "reopened_forward"}
-                ):
-                    self._sync_sandbox_check(
-                        selected_day,
-                        selected,
-                        completed=operation == "completed_forward",
-                    )
+                if operation in {"completed_forward", "reopened_forward"}:
+                    for task in affected:
+                        day = self._day(patient, task.hospital_day_id)
+                        self._sync_sandbox_check(
+                            day, task, completed=operation == "completed_forward"
+                        )
                 unit_of_work.patients.save(patient)
         except DomainError as error:
             raise InvalidOperationError(str(error)) from error
@@ -548,31 +585,8 @@ class TaskService(ServiceBase):
     @staticmethod
     def _sync_sandbox_check(day: HospitalDay, task: Task, *, completed: bool) -> None:
         """Mirror a source-day Sandbox task check without changing other scratch text."""
-        rebuilt: list[str] = []
-        changed = False
-        for line in day.sandbox_text.splitlines(keepends=True):
-            match = re.match(r"^(\s*-\s*\[)([ xX])(\]\s*)(.*?)(\r?\n)?$", line)
-            if match is None or changed:
-                rebuilt.append(line)
-                continue
-            try:
-                parsed = parse_task_input(
-                    match.group(4),
-                    TaskCategory.CLINICAL,
-                    discard_invalid_reminder=True,
-                )
-            except ValueError:
-                rebuilt.append(line)
-                continue
-            if " ".join(parsed.title.casefold().split()) != " ".join(
-                task.title.casefold().split()
-            ):
-                rebuilt.append(line)
-                continue
-            marker = "x" if completed else " "
-            rebuilt.append(
-                f"{match.group(1)}{marker}{match.group(3)}{match.group(4)}{match.group(5) or ''}"
-            )
-            changed = True
-        if changed:
-            day.update_sandbox("".join(rebuilt))
+        if task.category not in {TaskCategory.CLINICAL, TaskCategory.POCUS}:
+            return
+        updated = set_sandbox_checkbox(day.sandbox_text, task.title, checked=completed)
+        if updated != day.sandbox_text:
+            day.update_sandbox(updated)

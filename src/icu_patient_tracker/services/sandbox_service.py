@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from icu_patient_tracker.domain.enums import ReminderScheduleType, TaskCategory
+from icu_patient_tracker.domain.enums import ReminderScheduleType, TaskCategory, TaskStatus
 from icu_patient_tracker.domain.exceptions import DomainError
 from icu_patient_tracker.domain.reminder import Reminder
 from icu_patient_tracker.domain.task import Task
@@ -16,6 +16,7 @@ from icu_patient_tracker.persistence.exceptions import PersistenceError
 from icu_patient_tracker.services.common import ServiceBase, UnitOfWorkFactory
 from icu_patient_tracker.services.events import EventPublisher, HospitalDayChanged, TaskChanged
 from icu_patient_tracker.services.exceptions import InvalidOperationError
+from icu_patient_tracker.utils.sandbox_tasks import sandbox_checkboxes, task_identity
 from icu_patient_tracker.utils.task_input import TaskInput, parse_task_input
 
 _UNCHECKED = re.compile(r"^\s*-\s*\[\s*\]\s*(.+?)\s*$", re.IGNORECASE)
@@ -65,15 +66,94 @@ class SandboxService(ServiceBase):
             return self._day(self._patient(unit_of_work, patient_id), day_id).sandbox_text
 
     def save(self, patient_id: UUID, day_id: UUID, sandbox_text: str) -> str:
+        """Save exact notes and reconcile checkbox tasks atomically on every autosave."""
+        changed: dict[UUID, Task] = {}
         try:
             with self._unit_of_work_factory() as unit_of_work:
                 patient = self._patient(unit_of_work, patient_id)
                 day = self._day(patient, day_id)
+                previous_entries = sandbox_checkboxes(day.sandbox_text)
+                entries = sandbox_checkboxes(sandbox_text)
                 day.update_sandbox(sandbox_text)
+                existing = {
+                    task_identity(task.title): task
+                    for task in reversed(day.tasks)
+                    if task.category in {TaskCategory.CLINICAL, TaskCategory.POCUS}
+                }
+                seen: set[str] = set()
+                now = self._now()
+                new_identities = {task_identity(entry.task.title) for entry in entries}
+                for position, entry in enumerate(entries):
+                    values = entry.task
+                    identity = task_identity(values.title)
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    task = existing.get(identity)
+                    # Continuing to type an already-saved line edits its task rather than
+                    # creating a new task for every pause in typing.
+                    if task is None and len(previous_entries) == len(entries):
+                        previous_identity = task_identity(previous_entries[position].task.title)
+                        previous_task = existing.get(previous_identity)
+                        if (
+                            previous_identity not in new_identities
+                            and previous_task is not None
+                            and previous_task.source == "sandbox"
+                        ):
+                            task = previous_task
+                            for later_day in patient.hospital_days:
+                                if later_day.day_number < day.day_number:
+                                    continue
+                                for occurrence in later_day.tasks:
+                                    if occurrence.lineage_id == task.lineage_id:
+                                        occurrence.update_details(title=values.title)
+                                        changed[occurrence.id] = occurrence
+                            existing[identity] = task
+                    if task is None:
+                        task = Task(
+                            patient_id=patient_id,
+                            hospital_day_id=day_id,
+                            title=values.title,
+                            priority=values.priority,
+                            category=values.category,
+                            bucket=values.bucket,
+                            carry_forward=values.carry_forward if values.carry_explicit else False,
+                            source="sandbox",
+                        )
+                        if values.reminder is not None:
+                            task.attach_reminder(self._reminder(task, values, now))
+                        day.add_task(task)
+                        existing[identity] = task
+                        changed[task.id] = task
+                    # Apply checkbox changes only when the selected occurrence changes state.
+                    # Resaving unrelated notes must not reopen a later completed occurrence.
+                    completed = task.status is TaskStatus.COMPLETED
+                    if completed == entry.checked:
+                        continue
+                    for later_day in patient.hospital_days:
+                        if later_day.day_number < day.day_number:
+                            continue
+                        for occurrence in later_day.tasks:
+                            if occurrence.lineage_id != task.lineage_id:
+                                continue
+                            if entry.checked and occurrence.status in {
+                                TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.DEFERRED
+                            }:
+                                occurrence.complete(now)
+                                changed[occurrence.id] = occurrence
+                            elif not entry.checked and occurrence.status in {
+                                TaskStatus.COMPLETED, TaskStatus.CANCELLED
+                            }:
+                                occurrence.reopen()
+                                changed[occurrence.id] = occurrence
                 unit_of_work.patients.save(patient)
+        except DomainError as error:
+            raise InvalidOperationError(str(error)) from error
         except PersistenceError as error:
             raise self._translate(error) from error
         self._publisher.publish(HospitalDayChanged(str(day_id), "sandbox_saved"))
+        for task in changed.values():
+            self._publisher.publish(TaskChanged(str(task.id), "sandbox_reconciled"))
         return sandbox_text
 
     def preview(self, patient_id: UUID, day_id: UUID) -> SandboxExtractionPreview:

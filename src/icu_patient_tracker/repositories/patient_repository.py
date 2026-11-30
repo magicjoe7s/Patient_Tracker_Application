@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
+from icu_patient_tracker.domain.enums import AdmissionStatus
 from icu_patient_tracker.domain.patient import Patient
+
+if TYPE_CHECKING:
+    from icu_patient_tracker.persistence.sqlalchemy_patient_repository import PatientOverview
 
 
 class PatientRepository(Protocol):
@@ -23,8 +28,19 @@ class PatientRepository(Protocol):
         """Load one aggregate by its optional unique MRN."""
         ...
 
-    def list(self) -> tuple[Patient, ...]:
-        """Load every patient aggregate in deterministic display order."""
+    def list(
+        self,
+        *,
+        status: AdmissionStatus | None = None,
+        reminder_due_before: datetime | None = None,
+    ) -> tuple[Patient, ...]:
+        """Load patient aggregates in deterministic display order, optionally filtered."""
+        ...
+
+    def list_overviews(
+        self, *, status: AdmissionStatus | None = None, now: datetime | None = None
+    ) -> tuple[PatientOverview, ...]:
+        """List patient header data without loading full aggregates."""
         ...
 
     def save(self, patient: Patient) -> None:

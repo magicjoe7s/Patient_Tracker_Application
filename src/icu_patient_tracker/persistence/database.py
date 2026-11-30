@@ -9,8 +9,13 @@ from typing import Any
 
 from sqlalchemy import URL, Engine, create_engine, event, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
+from icu_patient_tracker.persistence.aggregate_cache import (
+    WRITING_KEY,
+    WROTE_KEY,
+    AggregateCache,
+)
 from icu_patient_tracker.persistence.unit_of_work import SqlAlchemyUnitOfWork
 
 
@@ -32,6 +37,8 @@ class DatabaseManager:
             expire_on_commit=False,
             autoflush=False,
         )
+        self._aggregate_cache = AggregateCache()
+        self._configure_cache_invalidation()
 
     @property
     def database_path(self) -> Path:
@@ -42,6 +49,7 @@ class DatabaseManager:
         """Create or formally migrate the database to the current schema revision."""
         from icu_patient_tracker.persistence.migration_manager import MigrationManager
 
+        self._aggregate_cache.invalidate()
         self._logger.info("Database initialization started")
         MigrationManager(self._database_path).upgrade()
         self.verify_connection()
@@ -61,7 +69,7 @@ class DatabaseManager:
 
     def unit_of_work(self) -> SqlAlchemyUnitOfWork:
         """Create an isolated transaction boundary with database-agnostic repositories."""
-        return SqlAlchemyUnitOfWork(self._session_factory)
+        return SqlAlchemyUnitOfWork(self._session_factory, self._aggregate_cache)
 
     def sqlite_settings(self) -> dict[str, str | int]:
         """Return connection safety settings without exposing a live connection."""
@@ -75,7 +83,38 @@ class DatabaseManager:
 
     def dispose(self) -> None:
         """Release all pooled connections before shutdown or database replacement."""
+        self._aggregate_cache.invalidate()
         self._engine.dispose()
+
+    def _configure_cache_invalidation(self) -> None:
+        """Bracket every writing commit so cached aggregates can never be served stale."""
+        cache = self._aggregate_cache
+
+        def release(session: Session) -> None:
+            session.info.pop(WROTE_KEY, None)
+            if session.info.pop(WRITING_KEY, False):
+                cache.end_write()
+
+        @event.listens_for(self._session_factory, "after_flush")
+        def mark_written(session: Session, flush_context: Any) -> None:
+            del flush_context
+            session.info[WROTE_KEY] = True
+            if not session.info.get(WRITING_KEY):
+                session.info[WRITING_KEY] = True
+                cache.begin_write()
+
+        @event.listens_for(self._session_factory, "before_commit")
+        def begin_commit(session: Session) -> None:
+            pending = bool(session.new or session.dirty or session.deleted)
+            if (pending or session.info.get(WROTE_KEY)) and not session.info.get(WRITING_KEY):
+                session.info[WRITING_KEY] = True
+                cache.begin_write()
+
+        @event.listens_for(self._session_factory, "after_transaction_end")
+        def finish_transaction(session: Session, transaction: Any) -> None:
+            # Fires after commit, rollback, and close for the outermost transaction.
+            if transaction.parent is None:
+                release(session)
 
     def _configure_sqlite_connections(self) -> None:
         @event.listens_for(self._engine, "connect")
