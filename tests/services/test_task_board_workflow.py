@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from icu_patient_tracker.domain.enums import AdmissionStatus, TaskCategory, TaskStatus
 from icu_patient_tracker.persistence.database import DatabaseManager
 from icu_patient_tracker.services.events import RecordingEventPublisher
+from icu_patient_tracker.services.general_task_service import GeneralTaskService
 from icu_patient_tracker.services.hospital_day_service import HospitalDayService
 from icu_patient_tracker.services.patient_service import PatientService
 from icu_patient_tracker.services.task_service import TaskService
@@ -100,8 +101,18 @@ def test_board_applies_category_specific_patient_eligibility(
         AdmissionStatus.DISCHARGED,
         AdmissionStatus.TRANSFERRED,
     }
-    housekeeping = tasks.board(category=TaskCategory.HOUSEKEEPING)
-    assert {row.patient_id for row in housekeeping} == set(created)
+    # Housekeeping belongs to no patient: it lands in the General pile instead.
+    assert tasks.board(category=TaskCategory.HOUSEKEEPING) == ()
+    general = GeneralTaskService(database_manager.unit_of_work).list()
+    assert sorted(task.title for task in general) == sorted(
+        f"{status.value}-housekeeping" for status in statuses
+    )
+    for patient_id in created:
+        assert all(
+            task.category is not TaskCategory.HOUSEKEEPING
+            for day in patients.get(patient_id).hospital_days
+            for task in day.tasks
+        )
 
 
 def test_board_is_rederived_from_canonical_task_mutations(

@@ -28,6 +28,7 @@ def test_patient_creation_defaults_and_debug_representation() -> None:
     assert patient.mrn == "123456"
     assert patient.name == "Bella"
     assert patient.admission_status is AdmissionStatus.ADMITTED
+    assert patient.code_status is CodeStatus.UNKNOWN
     assert patient.hospital_days == ()
     assert "Bella" in repr(patient)
 

@@ -21,7 +21,7 @@ from icu_patient_tracker.persistence.exceptions import (
     UnsupportedSchemaVersionError,
 )
 
-CURRENT_SCHEMA_REVISION = "0014_clinical_sync"
+CURRENT_SCHEMA_REVISION = "0020_merge_device_placement"
 
 
 class MigrationManager:
@@ -52,29 +52,37 @@ class MigrationManager:
             self._logger.exception("Database downgrade failed")
             raise MigrationError("Database schema downgrade failed.") from error
 
-    def current_revision(self) -> str | None:
-        """Return the database's recorded Alembic revision, if initialized."""
+    def current_revisions(self) -> tuple[str, ...]:
+        """Return every recorded Alembic head; empty when uninitialized.
+
+        A database can briefly record two heads (one per migration branch) after a partial
+        downgrade or an interrupted upgrade; upgrading to head then joins them again.
+        """
         if not self._database_path.exists():
-            return None
+            return ()
         engine = create_engine(URL.create("sqlite", database=str(self._database_path)))
         try:
             with engine.connect() as connection:
-                return MigrationContext.configure(connection).get_current_revision()
+                return tuple(sorted(MigrationContext.configure(connection).get_current_heads()))
         except SQLAlchemyError as error:
             raise MigrationError("Database schema revision could not be inspected.") from error
         finally:
             engine.dispose()
 
+    def current_revision(self) -> str | None:
+        """Return the recorded revision, joining branch heads with '+' if there are two."""
+        revisions = self.current_revisions()
+        return "+".join(revisions) if revisions else None
+
     def ensure_supported_schema(self) -> None:
         """Reject a revision not present in the packaged migration history."""
-        revision = self.current_revision()
-        if revision is None:
-            return
         known_revisions = {
             migration.revision
             for migration in ScriptDirectory.from_config(self._configuration).walk_revisions()
         }
-        if revision not in known_revisions:
+        for revision in self.current_revisions():
+            if revision in known_revisions:
+                continue
             self._logger.error("Unsupported database schema detected: revision=%s", revision)
             raise UnsupportedSchemaVersionError(
                 f"Database schema revision {revision!r} is not supported."

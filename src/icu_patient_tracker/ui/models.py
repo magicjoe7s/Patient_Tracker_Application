@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from uuid import UUID
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPersistentModelIndex, Qt, Signal
+from PySide6.QtGui import QColor
 
 Identifier = str | UUID
 EMPTY_INDEX = QModelIndex()
@@ -20,6 +22,8 @@ class ListRow:
     primary: str
     secondary: str = ""
     checked: bool | None = None
+    decoration: str | None = None
+    tooltip: str = ""
 
 
 class StableListModel(QAbstractListModel):
@@ -55,7 +59,15 @@ class StableListModel(QAbstractListModel):
         if role == self.SecondaryRole:
             return row.secondary
         if role == Qt.ItemDataRole.AccessibleTextRole:
-            return f"{row.primary} {row.secondary}".strip()
+            return f"{row.primary} {row.secondary} {row.tooltip}".strip()
+        if role == Qt.ItemDataRole.DecorationRole and row.decoration:
+            return QColor(row.decoration)
+        if role == Qt.ItemDataRole.ToolTipRole and sys.platform == "darwin":
+            # The narrow Mac sidebar elides long rows, so hover shows the full text first.
+            full = row.primary if not row.secondary else f"{row.primary}\n{row.secondary}"
+            return f"{full}\n{row.tooltip}" if row.tooltip else full
+        if role == Qt.ItemDataRole.ToolTipRole and row.tooltip:
+            return row.tooltip
         if role == Qt.ItemDataRole.CheckStateRole and row.checked is not None:
             return Qt.CheckState.Checked if row.checked else Qt.CheckState.Unchecked
         return None
@@ -90,7 +102,12 @@ class StableListModel(QAbstractListModel):
             return True
         rows = list(self._rows)
         rows[index.row()] = ListRow(
-            current.identifier, current.primary, current.secondary, checked
+            current.identifier,
+            current.primary,
+            current.secondary,
+            checked,
+            current.decoration,
+            current.tooltip,
         )
         self._rows = tuple(rows)
         self.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
@@ -138,9 +155,31 @@ class StableListModel(QAbstractListModel):
         return tuple(row.identifier for row in self._rows)
 
     def replace(self, rows: Iterable[ListRow]) -> None:
-        self.beginResetModel()
-        self._rows = tuple(rows)
-        self.endResetModel()
+        replacement = tuple(rows)
+        if replacement == self._rows:
+            return
+        if tuple(row.identifier for row in replacement) != self.identifiers():
+            self.beginResetModel()
+            self._rows = replacement
+            self.endResetModel()
+            return
+        previous = self._rows
+        self._rows = replacement
+        changed = [
+            index
+            for index, pair in enumerate(zip(previous, replacement, strict=True))
+            if pair[0] != pair[1]
+        ]
+        if not changed:
+            return
+        start = end = changed[0]
+        for index in changed[1:]:
+            if index == end + 1:
+                end = index
+                continue
+            self.dataChanged.emit(self.index(start, 0), self.index(end, 0))
+            start = end = index
+        self.dataChanged.emit(self.index(start, 0), self.index(end, 0))
 
     def identifier(self, index: QModelIndex) -> Identifier | None:
         value = self.data(index, self.IdentifierRole)

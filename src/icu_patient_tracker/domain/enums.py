@@ -31,6 +31,14 @@ class AdmissionStatus(StrEnum):
     ARCHIVED = "archived"
 
 
+class CareMode(StrEnum):
+    """Patient-level documentation workflow."""
+
+    ICU = "icu"
+    ER = "er"
+    HOSPITALIST = "hospitalist"
+
+
 class CodeStatus(StrEnum):
     """Patient-level cardiopulmonary resuscitation directive."""
 
@@ -88,6 +96,9 @@ class DeviceType(StrEnum):
     FECAL_FOLEY = "fecal_foley"
     ARTERIAL_CATHETER = "arterial_catheter"
     FEEDING_TUBE = "feeding_tube"
+    NASOGASTRIC_TUBE = "nasogastric_tube"
+    ESOPHAGOSTOMY_TUBE = "esophagostomy_tube"
+    LONG_LINE = "long_line"
     CHEST_TUBE = "chest_tube"
     ABDOMINAL_DRAIN = "abdominal_drain"
     SUBCUTANEOUS_DRAIN = "subcutaneous_drain"
@@ -182,3 +193,21 @@ class Workspace(StrEnum):
     CHARTING = "charting"
     SOAP = "soap"
     TASKS = "tasks"
+
+
+class RoundShiftType(StrEnum):
+    DAY = "day"
+    OVERNIGHT = "overnight"
+
+
+class RoundNoteStatus(StrEnum):
+    ACTIVE = "active"
+    DISMISSED = "dismissed"
+
+
+class RoundPromotionType(StrEnum):
+    TASK = "task"
+    DIAGNOSTIC = "diagnostic"
+    DIAGNOSTIC_RESULT = "diagnostic_result"
+    PROBLEM_DETAIL = "problem_detail"
+    SOAP = "soap"

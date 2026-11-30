@@ -32,6 +32,7 @@ class Problem:
     priority: ClinicalPriority = ClinicalPriority.ROUTINE
     identified_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     resolved_at: datetime | None = None
+    relevance_reviewed_at: datetime | None = None
     assessment: str = ""
     plan: str = ""
     notes: str = ""
@@ -54,6 +55,8 @@ class Problem:
         self.status = require_enum(self.status, ProblemStatus, "status")
         self.priority = require_enum(self.priority, ClinicalPriority, "priority")
         require_aware_datetime(self.identified_at, "identified_at")
+        if self.relevance_reviewed_at is not None:
+            require_aware_datetime(self.relevance_reviewed_at, "relevance_reviewed_at")
         if self.ordering_position < 0:
             raise DomainValidationError("ordering_position must not be negative.")
         if self.source_problem_id == self.id:
@@ -78,6 +81,19 @@ class Problem:
             raise DomainValidationError("A resolved problem requires resolved_at.")
         if self.status is not ProblemStatus.RESOLVED and self.resolved_at is not None:
             raise DomainValidationError("Only a resolved problem may have resolved_at.")
+
+    @property
+    def needs_relevance_review(self) -> bool:
+        """Whether this carried daily occurrence still needs explicit confirmation."""
+        return (
+            self.source_problem_id is not None
+            and self.status not in {ProblemStatus.RESOLVED, ProblemStatus.INACTIVE}
+            and self.relevance_reviewed_at is None
+        )
+
+    def set_relevance_reviewed(self, reviewed: bool) -> None:
+        self.relevance_reviewed_at = datetime.now(UTC) if reviewed else None
+        self.updated_at = datetime.now(UTC)
 
     def change_status(self, status: ProblemStatus, changed_at: datetime | None = None) -> None:
         """Apply an explicit supported problem-state transition."""

@@ -8,7 +8,7 @@ from PySide6.QtCore import QModelIndex
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
-    QHBoxLayout,
+    QGridLayout,
     QListView,
     QMessageBox,
     QPushButton,
@@ -21,6 +21,7 @@ from icu_patient_tracker.domain.enums import ReminderScheduleType, TaskCategory,
 from icu_patient_tracker.domain.task import Task
 from icu_patient_tracker.ui.controller import PresentationController
 from icu_patient_tracker.ui.models import ListRow, StableListModel
+from icu_patient_tracker.ui.reentrancy import non_reentrant
 
 
 class TaskPanel(QWidget):
@@ -37,7 +38,8 @@ class TaskPanel(QWidget):
         self.list_view.setAccessibleName("Tasks for selected hospital day")
         self.list_view.setModel(self.model)
         self.category_toggles: dict[TaskCategory, QCheckBox] = {}
-        category_row = QHBoxLayout()
+        category_grid = QGridLayout()
+        category_index = 0
         for label, category in TaskEditorDialog.CATEGORIES:
             if category is TaskCategory.ADMINISTRATIVE:
                 continue
@@ -45,16 +47,18 @@ class TaskPanel(QWidget):
             toggle.setChecked(True)
             toggle.toggled.connect(lambda _checked: self.refresh())
             self.category_toggles[category] = toggle
-            category_row.addWidget(toggle)
+            category_grid.addWidget(toggle, category_index // 2, category_index % 2)
+            toggle.hide()
+            category_index += 1
         self.hide_completed_by_category: dict[TaskCategory, QCheckBox] = {}
-        hide_row = QHBoxLayout()
+        hide_grid = QGridLayout()
         hide_labels = {
             TaskCategory.CLINICAL: "To Do",
             TaskCategory.POCUS: "POCUS",
             TaskCategory.DIAGNOSTIC: "Pending",
             TaskCategory.HOUSEKEEPING: "Housekeeping",
         }
-        for category, label in hide_labels.items():
+        for index, (category, label) in enumerate(hide_labels.items()):
             toggle = QCheckBox(f"Hide completed {label}")
             toggle.toggled.connect(
                 lambda hidden, category=category: self._hide_completed_changed(
@@ -62,7 +66,8 @@ class TaskPanel(QWidget):
                 )
             )
             self.hide_completed_by_category[category] = toggle
-            hide_row.addWidget(toggle)
+            hide_grid.addWidget(toggle, index, 0)
+            toggle.hide()
         # Compatibility alias for callers that historically controlled To Do only.
         self.hide_completed = self.hide_completed_by_category[TaskCategory.CLINICAL]
         self.add_button = QPushButton("Add")
@@ -70,19 +75,21 @@ class TaskPanel(QWidget):
         self.toggle_button = QPushButton("Complete / Reopen")
         self.omit_button = QPushButton("Omit Diagnostic")
         self.delete_button = QPushButton("Delete lineage")
-        buttons = QHBoxLayout()
-        for button in (
-            self.add_button,
-            self.edit_button,
-            self.toggle_button,
-            self.omit_button,
-            self.delete_button,
+        buttons = QGridLayout()
+        for index, button in enumerate(
+            (
+                self.add_button,
+                self.edit_button,
+                self.toggle_button,
+                self.omit_button,
+                self.delete_button,
+            )
         ):
-            buttons.addWidget(button)
+            buttons.addWidget(button, index // 2, index % 2)
         layout = QVBoxLayout(self)
-        layout.addLayout(category_row)
-        layout.addLayout(hide_row)
-        layout.addWidget(self.list_view)
+        layout.addLayout(category_grid)
+        layout.addLayout(hide_grid)
+        layout.addWidget(self.list_view, 1)
         layout.addLayout(buttons)
         self.add_button.clicked.connect(lambda: self._prompt_add())
         self.edit_button.clicked.connect(self._prompt_edit)
@@ -157,10 +164,10 @@ class TaskPanel(QWidget):
         if toggle is not None:
             toggle.setChecked(True)
 
-    def prompt_add(self, category: TaskCategory) -> None:
+    def prompt_add(self, category: TaskCategory, *, parent: QWidget | None = None) -> None:
         """Select a category and open the shared structured task editor."""
         self.select_category(category)
-        self._prompt_add(category)
+        self._prompt_add(category, parent=parent)
 
     def set_all_hide_completed(self, hidden: bool) -> None:
         """Persist one explicit visibility state for every task category."""
@@ -181,8 +188,11 @@ class TaskPanel(QWidget):
         self._load_hide_preference()
         self.refresh()
 
-    def _prompt_add(self, category: TaskCategory = TaskCategory.CLINICAL) -> None:
-        dialog = TaskEditorDialog(self, category=category)
+    @non_reentrant
+    def _prompt_add(
+        self, category: TaskCategory = TaskCategory.CLINICAL, *, parent: QWidget | None = None
+    ) -> None:
+        dialog = TaskEditorDialog(parent if parent is not None else self, category=category)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
@@ -211,6 +221,7 @@ class TaskPanel(QWidget):
             self.refresh()
             self.list_view.setCurrentIndex(self.model.index_for(task.id))
 
+    @non_reentrant
     def _prompt_edit(self, index: QModelIndex | None = None) -> None:
         del index
         task_id = self.selected_id()
@@ -253,6 +264,7 @@ class TaskPanel(QWidget):
         if task_id is not None and self._controller.omit_diagnostic(task_id):
             self.refresh()
 
+    @non_reentrant
     def _confirm_delete(self) -> None:
         task_id = self.selected_id()
         if task_id is None:

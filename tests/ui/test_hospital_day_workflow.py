@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from icu_patient_tracker.app.bootstrap import ApplicationRuntime, create_runtime
 from icu_patient_tracker.app.config import AppConfig, ConfigManager
@@ -95,6 +95,61 @@ def test_navigation_wraps_and_commits_outgoing_editor_before_selection(
         assert runtime.controller.context.hospital_day_id == second.id
         assert workspace.previous_button.isEnabled()
         assert workspace.next_button.isEnabled()
+    finally:
+        runtime.shutdown()
+
+
+def test_new_day_carries_pending_device_free_text(tmp_path: Path) -> None:
+    runtime = make_runtime(tmp_path)
+    try:
+        workspace = runtime.window.workspace
+        patient_id = runtime.controller.context.patient_id
+        first = runtime.controller.selected_day()
+        assert patient_id is not None and first is not None
+        workspace.instrumentation.editor.setPlainText(
+            "Arterial line — left dorsal pedal\nOxygen hood at 40%"
+        )
+        second_start = datetime.combine(
+            first.calendar_date + timedelta(days=1),
+            time(hour=8),
+            tzinfo=first.start_at.tzinfo,
+        )
+
+        second = workspace.create_day(second_start)
+
+        assert second is not None
+        assert workspace.instrumentation.editor.toPlainText() == (
+            "Arterial line — left dorsal pedal\nOxygen hood at 40%"
+        )
+        stored = runtime.controller.services.days.get(patient_id, second.id)
+        assert [device.anatomical_location for device in stored.instrumentation.active_devices] == [
+            "Arterial line — left dorsal pedal",
+            "Oxygen hood at 40%",
+        ]
+    finally:
+        runtime.shutdown()
+
+
+def test_new_day_prompt_defaults_to_the_day_after_latest_hospital_day(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime = make_runtime(tmp_path)
+    captured: dict[str, str] = {}
+
+    def choose_default(*args, **kwargs):
+        captured["text"] = kwargs["text"]
+        return kwargs["text"], True
+
+    monkeypatch.setattr(QInputDialog, "getText", choose_default)
+    try:
+        first = runtime.controller.selected_day()
+        assert first is not None
+        runtime.window.workspace.prompt_create_day()
+        second = runtime.controller.selected_day()
+        assert second is not None
+        expected = first.calendar_date + timedelta(days=1)
+        assert captured["text"] == expected.isoformat()
+        assert second.calendar_date == expected
     finally:
         runtime.shutdown()
 

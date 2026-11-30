@@ -48,6 +48,7 @@ class HospitalDay:
     faculty: str = ""
     sandbox_text: str = ""
     emr_uploaded: bool = False
+    problem_review_enabled: bool = True
     id: UUID = field(default_factory=uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -69,6 +70,8 @@ class HospitalDay:
         validate_audit_timestamps(self.created_at, self.updated_at)
         if "\n" in self.overnight_resident or "\n" in self.faculty:
             raise DomainValidationError("SOAP staff attribution must be a single line.")
+        if not isinstance(self.problem_review_enabled, bool):
+            raise DomainValidationError("problem_review_enabled must be a boolean.")
         if not isinstance(self.emr_uploaded, bool):
             raise DomainValidationError("emr_uploaded must be a boolean.")
         if self.calendar_date != self.start_at.date():
@@ -115,6 +118,18 @@ class HospitalDay:
     def soap_documents(self) -> tuple[SOAPDocument, ...]:
         """Return SOAP documents in creation order."""
         return tuple(sorted(self._soap_documents, key=lambda document: document.created_at))
+
+    def restore_structure_from(self, other: HospitalDay) -> None:
+        """Replace problems, devices, and tasks with those of an earlier copy of this day.
+
+        Used to undo a SOAP sync: free-text fields and notes are left untouched.
+        """
+        if other.id != self.id or other.patient_id != self.patient_id:
+            raise DomainValidationError("Structure can only be restored from the same day.")
+        self._problem_list = other._problem_list
+        self._instrumentation = other._instrumentation
+        self._tasks = list(other._tasks)
+        self._touch()
 
     def add_task(self, task: Task) -> None:
         """Attach a task with matching patient and hospital-day ownership."""

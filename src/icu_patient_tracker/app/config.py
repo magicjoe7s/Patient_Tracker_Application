@@ -19,9 +19,10 @@ class AppConfig:
     database_path: Path = Path("patient_tracker.sqlite3")
     backup_directory: Path = Path("backups")
     backup_retention_count: int = 10
-    autosave_debounce_seconds: float = 2.0
+    autosave_debounce_seconds: float = 10.0
     autosave_retry_seconds: float = 5.0
     soap_daytime_resident: str = ""
+    er_signature: str = ""
     minimize_after_copy: bool = True
     sync_enabled: bool = False
     sync_base_url: str = "http://127.0.0.1:8765"
@@ -95,11 +96,12 @@ class ConfigManager:
         )
         backup_directory = raw_data.get("backup_directory", self._data_directory / "backups")
         backup_retention_count = raw_data.get("backup_retention_count", 10)
-        autosave_debounce_seconds = raw_data.get("autosave_debounce_seconds", 2.0)
-        if autosave_debounce_seconds == 0.7:
-            autosave_debounce_seconds = 2.0
+        autosave_debounce_seconds = raw_data.get("autosave_debounce_seconds", 10.0)
+        if autosave_debounce_seconds in {0.7, 2.0}:
+            autosave_debounce_seconds = 10.0
         autosave_retry_seconds = raw_data.get("autosave_retry_seconds", 5.0)
         soap_daytime_resident = raw_data.get("soap_daytime_resident", "")
+        er_signature = raw_data.get("er_signature", "")
         minimize_after_copy = raw_data.get("minimize_after_copy", True)
         sync_enabled = raw_data.get("sync_enabled", False)
         sync_base_url = raw_data.get("sync_base_url", "http://127.0.0.1:8765")
@@ -124,6 +126,8 @@ class ConfigManager:
             raise ValueError("The autosave_retry_seconds setting must not be negative.")
         if not isinstance(soap_daytime_resident, str) or "\n" in soap_daytime_resident:
             raise ValueError("The SOAP daytime resident must be single-line text.")
+        if not isinstance(er_signature, str) or "\n" in er_signature:
+            raise ValueError("The ER note signature must be single-line text.")
         if not isinstance(minimize_after_copy, bool):
             raise ValueError("The minimize_after_copy setting must be a boolean.")
         if not isinstance(sync_enabled, bool):
@@ -157,6 +161,7 @@ class ConfigManager:
             autosave_debounce_seconds=float(autosave_debounce_seconds),
             autosave_retry_seconds=float(autosave_retry_seconds),
             soap_daytime_resident=" ".join(soap_daytime_resident.split()),
+            er_signature=" ".join(er_signature.split()),
             minimize_after_copy=minimize_after_copy,
             sync_enabled=sync_enabled,
             sync_base_url=sync_base_url.rstrip("/"),

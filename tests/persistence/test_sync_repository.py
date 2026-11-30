@@ -27,9 +27,18 @@ def test_sync_foundation_migration_adds_tables_and_tracking_columns(
         }
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()
 
-    assert {"sync_devices", "sync_outbox", "sync_conflicts", "sync_state"} <= tables
+    assert {
+        "sync_devices",
+        "sync_outbox",
+        "sync_conflicts",
+        "sync_state",
+        "round_patient_reviews",
+        "round_passes",
+        "round_notes",
+        "round_promotions",
+    } <= tables
     assert {"server_version", "deleted_at"} <= patient_columns
-    assert revision == ("0014_clinical_sync",)
+    assert revision == ("0020_merge_device_placement",)
 
 
 def test_device_identity_is_created_once_and_cursor_only_moves_forward(

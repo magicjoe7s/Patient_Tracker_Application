@@ -9,7 +9,11 @@ from typing import Protocol
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
-from icu_patient_tracker.services.reminder_service import HourlyDigest, ReminderService
+from icu_patient_tracker.services.reminder_service import (
+    HOUSEKEEPING_HOURS,
+    HourlyDigest,
+    ReminderService,
+)
 
 
 class NotificationSink(Protocol):
@@ -66,21 +70,28 @@ class QtReminderAdapter(QObject):
     ) -> None:
         super().__init__()
         self._service = service
+        self._stopped = False
+        self._polling = False
+        self._last_failure: str | None = None
         self._now = now or (lambda: datetime.now(UTC))
         self._notification_sink = notification_sink or QtSystemTrayNotificationSink()
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self.poll)
         self._last_digest_hour: datetime | None = None
+        self._digest_polled = False
         self._pending_digest: HourlyDigest | None = None
         self._displayed_digest: HourlyDigest | None = None
         self._digest_snoozed_until: datetime | None = None
 
     def start(self) -> None:
+        self._stopped = False
         self.poll()
-        self._timer.start()
+        if not self._stopped:
+            self._timer.start()
 
     def stop(self) -> None:
+        self._stopped = True
         self._timer.stop()
         close = getattr(self._notification_sink, "close", None)
         if callable(close):
@@ -88,6 +99,9 @@ class QtReminderAdapter(QObject):
 
     def poll(self) -> None:
         """Perform one deterministic poll; useful directly in headless tests."""
+        if self._stopped or self._polling:
+            return
+        self._polling = True
         try:
             now = self._now()
             due = self._service.due()
@@ -98,8 +112,14 @@ class QtReminderAdapter(QObject):
                 self._notification_sink.show("ICU Patient Tracker", summary)
                 self._service.mark_shown(reminder.id for reminder in due)
             self._poll_digest(now)
+            self._last_failure = None
         except Exception as error:  # Qt callbacks cannot return errors to their caller.
-            self.failure.emit(str(error))
+            message = str(error)
+            if not self._stopped and message != self._last_failure:
+                self._last_failure = message
+                self.failure.emit(message)
+        finally:
+            self._polling = False
 
     def snooze_digest(self) -> None:
         """Hide the current digest for the standard five-minute interval."""
@@ -108,24 +128,46 @@ class QtReminderAdapter(QObject):
             self._digest_snoozed_until = self._now() + timedelta(minutes=5)
 
     def _poll_digest(self, now: datetime) -> None:
+        if self._stopped:
+            return
         hour = now.replace(minute=0, second=0, microsecond=0)
-        if self._last_digest_hour is None and now.minute != 0:
+        first_poll = not self._digest_polled
+        self._digest_polled = True
+        if (
+            first_poll
+            and now.minute != 0
+            and now.astimezone().hour not in HOUSEKEEPING_HOURS
+        ):
+            # Starting mid-hour skips that hour's clinical digest, but never the
+            # housekeeping popup: launching at 9:04 should still show it.
             self._last_digest_hour = hour
             return
         if self._last_digest_hour != hour:
-            self._last_digest_hour = hour
             digest = self._service.hourly_digest()
-            self._pending_digest = digest if digest.has_content else None
+            # Mark the hour only after the digest was built, so a transient
+            # failure is retried on the next poll instead of losing the hour.
+            self._last_digest_hour = hour
+            self._pending_digest = digest
             self._displayed_digest = None
             self._digest_snoozed_until = None
         if self._pending_digest is None:
             return
         if self._digest_snoozed_until is not None and now < self._digest_snoozed_until:
             return
-        self._displayed_digest = self._pending_digest
-        self.digest_ready.emit(self._displayed_digest)
+        # Recheck snoozed work so completed tasks do not bring back an empty popup.
+        digest = (
+            self._service.hourly_digest()
+            if self._digest_snoozed_until is not None
+            else self._pending_digest
+        )
+        # Consume before notifying: a subscriber may snooze immediately.
         self._pending_digest = None
         self._digest_snoozed_until = None
+        if not digest.has_content and not digest.is_housekeeping:
+            self._displayed_digest = None
+            return
+        self._displayed_digest = digest
+        self.digest_ready.emit(self._displayed_digest)
 
     @staticmethod
     def _privacy_safe_summary(due_count: int) -> str:

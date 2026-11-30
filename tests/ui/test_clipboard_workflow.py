@@ -1,6 +1,6 @@
 """Headless Slice 10 clipboard and visible EMR-state tests."""
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from icu_patient_tracker.app.bootstrap import create_runtime
@@ -35,13 +35,25 @@ def test_copy_actions_use_system_clipboard_and_show_day_upload_state(tmp_path: P
         assert soap.save()
         assert soap.copy_to_clipboard()
         assert (
-            runtime.application.clipboard().text().startswith("# Day #INPUT# ICU hospitalization")
+            runtime.application.clipboard().text().startswith("# Day 1 ICU Hospitalization")
         )
         selected_day = runtime.controller.selected_day()
         assert selected_day is not None
         assert selected_day.emr_uploaded is True
         assert runtime.window.workspace.emr_uploaded.isChecked()
         assert runtime.window.workspace.emr_badge.text() == "SOAP IN EMR"
+        patient_index = runtime.window.patient_panel.model.index_for(
+            runtime.controller.context.patient_id
+        )
+        assert "SOAP copied ✓" in str(runtime.window.patient_panel.model.data(patient_index))
+
+        assert runtime.controller.create_day(
+            selected_day.start_at + timedelta(days=1)
+        ) is not None
+        patient_index = runtime.window.patient_panel.model.index_for(
+            runtime.controller.context.patient_id
+        )
+        assert "SOAP not copied" in str(runtime.window.patient_panel.model.data(patient_index))
 
         summary = runtime.window.workspace.patient_summary
         summary.copy_name_button.click()

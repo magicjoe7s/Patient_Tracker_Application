@@ -10,6 +10,7 @@ from typing import cast
 
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
+from icu_patient_tracker.app.account_profile import apply_pending_profile_reset
 from icu_patient_tracker.app.config import AppConfig, ConfigManager
 from icu_patient_tracker.app.single_instance import SingleInstanceCoordinator
 from icu_patient_tracker.persistence.autosave import AutosaveController
@@ -24,14 +25,19 @@ from icu_patient_tracker.services.clinical_sync_service import ClinicalSyncServi
 from icu_patient_tracker.services.clipboard_service import ClipboardService
 from icu_patient_tracker.services.common import UnitOfWorkFactory
 from icu_patient_tracker.services.diagnostic_result_service import DiagnosticResultService
+from icu_patient_tracker.services.er_document_mapping import ERDocumentMapper
 from icu_patient_tracker.services.events import InProcessEventDispatcher
+from icu_patient_tracker.services.exceptions import ApplicationServiceError
+from icu_patient_tracker.services.general_task_service import GeneralTaskService
 from icu_patient_tracker.services.hospital_day_service import HospitalDayService
 from icu_patient_tracker.services.instrumentation_service import InstrumentationService
 from icu_patient_tracker.services.patient_service import PatientService
 from icu_patient_tracker.services.problem_service import ProblemService
 from icu_patient_tracker.services.recovery_service import RecoveryService
 from icu_patient_tracker.services.reminder_service import ReminderService
+from icu_patient_tracker.services.rounds_service import RoundsService
 from icu_patient_tracker.services.sandbox_service import SandboxService
+from icu_patient_tracker.services.scribe_rounds_service import ScribeRoundsService
 from icu_patient_tracker.services.search_service import SearchService
 from icu_patient_tracker.services.settings_service import SettingsService
 from icu_patient_tracker.services.soap_service import SOAPService
@@ -81,6 +87,8 @@ class ApplicationRuntime:
             self.logger.warning("Application shutdown cancelled because pending data was not saved")
             return False
         if self.sync is not None:
+            if not self.window.exiting_with_recovery:
+                self.sync.sync_before_shutdown()
             self.sync.stop()
         if self.global_hotkeys is not None:
             self.global_hotkeys.stop()
@@ -106,12 +114,16 @@ def create_runtime(
     config_path: Path | None = None,
     *,
     desktop_integration: bool = False,
+    account_required: bool = False,
 ) -> ApplicationRuntime:
     """Construct the complete desktop object graph from concrete implementations."""
     config_manager = ConfigManager(config_path)
+    config = config_manager.load()
+    archived_profile = apply_pending_profile_reset(config_manager.config_path.parent, config)
     logger = initialize_logging(config_manager.config_path.parent / "logs", "INFO")
     logger.info("Application startup started")
-    config = config_manager.load()
+    if archived_profile is not None:
+        logger.info("Previous local account profile archived at %s", archived_profile)
     set_log_level(config.log_level)
 
     existing_application = cast(QApplication | None, QApplication.instance())
@@ -146,8 +158,18 @@ def create_runtime(
     recovery_service = RecoveryService(
         RecoveryStore(config_manager.config_path.parent / "recovery.json"),
         dispatcher,
-        debounce_seconds=config.autosave_debounce_seconds,
+        # Recovery is a small local JSON snapshot; keep it prompt even though
+        # canonical database autosave waits for a longer typing pause.
+        debounce_seconds=min(config.autosave_debounce_seconds, 2.0),
     )
+    def er_signature() -> str:
+        # A settings read problem must not block note creation; the note then
+        # shows a fill-in field instead of a name.
+        try:
+            return config_manager.load().er_signature
+        except (ValueError, RuntimeError):
+            return ""
+
     services = ServiceBundle(
         patients=PatientService(unit_of_work, dispatcher),
         days=HospitalDayService(unit_of_work, dispatcher),
@@ -155,7 +177,11 @@ def create_runtime(
         tasks=TaskService(unit_of_work, dispatcher),
         diagnostic_results=DiagnosticResultService(unit_of_work, dispatcher),
         instrumentation=InstrumentationService(unit_of_work, dispatcher),
-        soap=SOAPService(unit_of_work, dispatcher),
+        soap=SOAPService(
+            unit_of_work,
+            dispatcher,
+            er_mapper=ERDocumentMapper(signature=er_signature),
+        ),
         sandbox=SandboxService(unit_of_work, dispatcher),
         search=SearchService(unit_of_work, dispatcher),
         settings=SettingsService(config_manager, dispatcher),
@@ -164,7 +190,16 @@ def create_runtime(
         clipboard=ClipboardService(unit_of_work, clipboard_writer, dispatcher),
         analytics=AnalyticsService(unit_of_work, clipboard_writer),
         recovery=recovery_service,
+        rounds=RoundsService(unit_of_work, dispatcher),
+        scribe_rounds=ScribeRoundsService(unit_of_work, dispatcher),
+        general_tasks=GeneralTaskService(unit_of_work, dispatcher),
     )
+    try:
+        moved = services.general_tasks.adopt_patient_housekeeping()
+        if moved:
+            logger.info("Moved %d housekeeping item(s) into the General pile", moved)
+    except ApplicationServiceError:
+        logger.exception("Could not move patient housekeeping into the General pile")
     controller = PresentationController(services)
     autosave_coordinator = AutosaveCoordinator(
         AutosaveController(
@@ -208,7 +243,11 @@ def create_runtime(
     )
     window.exit_requested.connect(runtime.exit_application)
     runtime.sync = QtSyncAdapter(
-        ClinicalSyncService(database.unit_of_work), controller, window, config_manager.config_path
+        ClinicalSyncService(database.unit_of_work),
+        controller,
+        window,
+        config_manager.config_path,
+        account_required=account_required,
     )
     if desktop_integration and shared_tray_icon is not None:
         runtime.tray = DesktopTrayAdapter(
@@ -225,6 +264,7 @@ def create_runtime(
                 "toggle_application": window.toggle_application_visibility,
                 "toggle_task_board": window.toggle_task_board,
                 "capture_diagnostic_result": window.show_diagnostic_result_capture,
+                "copy_mrn": window.copy_mrn_from_hotkey,
             },
             application=application,
             logger=logger,
@@ -255,7 +295,7 @@ def run_application(arguments: Sequence[str]) -> int:
         instance = SingleInstanceCoordinator(data_directory)
         if not instance.acquire_or_notify():
             return 0
-        runtime = create_runtime(arguments, desktop_integration=True)
+        runtime = create_runtime(arguments, desktop_integration=True, account_required=True)
         instance.activation_requested.connect(runtime.window.activate_main_window)
         runtime.window.show()
         return runtime.application.exec()

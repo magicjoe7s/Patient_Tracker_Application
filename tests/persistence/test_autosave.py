@@ -1,5 +1,7 @@
 """Deterministic debounce, flush, failure, retry, and shutdown tests."""
 
+from threading import Event, Thread
+
 import pytest
 
 from icu_patient_tracker.domain.patient import Patient
@@ -28,10 +30,10 @@ def test_dirty_state_debounces_and_coalesces_rapid_changes() -> None:
         lambda: saves.append("saved"), clock=clock, debounce_seconds=0.7
     )
 
-    controller.mark_dirty()
+    assert controller.mark_dirty()
     first_deadline = controller.deadline
     clock.advance(0.5)
-    controller.mark_dirty()
+    assert not controller.mark_dirty()
     assert controller.deadline is not None
     assert first_deadline is not None
     assert controller.deadline > first_deadline
@@ -96,3 +98,30 @@ def test_failed_transaction_does_not_clear_autosave_dirty_state(
     with database_manager.unit_of_work() as unit_of_work:
         assert not unit_of_work.patients.exists(patient.id)
     assert controller.is_dirty
+
+
+def test_edit_during_save_remains_dirty_for_a_followup_save() -> None:
+    entered = Event()
+    release = Event()
+    saves: list[str] = []
+
+    def save() -> None:
+        saves.append("saved")
+        entered.set()
+        release.wait(2)
+
+    controller = AutosaveController(save, debounce_seconds=0)
+    controller.mark_dirty()
+    worker = Thread(target=controller.save_now)
+    worker.start()
+    assert entered.wait(1)
+
+    controller.mark_dirty()
+    release.set()
+    worker.join(2)
+
+    assert controller.is_dirty
+    assert saves == ["saved"]
+    assert controller.save_now()
+    assert saves == ["saved", "saved"]
+    assert not controller.is_dirty

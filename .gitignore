@@ -36,3 +36,11 @@ sync-credentials*.json
 pytest-results.txt
 local-changes-backup.patch
 staged-changes-backup.patch
+
+# Local test runs, build output, scratch folders and preview screenshots
+.pytest-*/
+dist-*/
+tmp*/
+*.lnk
+*-preview.png
+unicode-font-*.png

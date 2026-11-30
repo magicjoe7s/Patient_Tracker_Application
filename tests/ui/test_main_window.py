@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QGroupBox, QLabel, QMessageBox, QPushButton
 
 from icu_patient_tracker.app.bootstrap import create_runtime
 from icu_patient_tracker.app.config import AppConfig, ConfigManager
+from tests.ui.wait import wait_for
 
 
 def make_runtime(tmp_path: Path):
@@ -50,6 +51,10 @@ def test_main_window_uses_legacy_reference_workspace_composition(tmp_path: Path)
         assert {"Actions", "Filters", "Status", "Patient Summary", "Day Workspace"} <= (
             group_titles
         )
+        assert "Search patients" not in group_titles
+        assert window.patient_panel.filters_group.isCheckable()
+        assert not window.patient_panel.filters_group.isChecked()
+        assert window.patient_panel.filters_content.isHidden()
         assert {
             "Pertinent exam findings (AM)",
             "Diagnostics",
@@ -66,29 +71,78 @@ def test_main_window_uses_legacy_reference_workspace_composition(tmp_path: Path)
             is window.workspace.charting.diagnostics
         )
         assert not window.workspace.charting.assessment.isHidden()
-        assert window.patient_panel.patients_mode_button.text() == "[Patients]"
-        assert window.patient_panel.tasks_mode_button.text() == "Tasks"
-        window.patient_panel.show_tasks_mode()
+        assert window.patient_panel.mode_toggle_button.text() == "Tasks"
+        assert not window.patient_panel.mode_toggle_button.isChecked()
+        window.patient_panel.mode_toggle_button.click()
         assert window.patient_panel.sidebar_stack.currentWidget() is window.patient_panel.task_page
-        assert window.patient_panel.tasks_mode_button.text() == "[Tasks]"
-        window.patient_panel.show_patients_mode()
+        assert window.patient_panel.mode_toggle_button.text() == "Patients"
+        assert window.patient_panel.mode_toggle_button.isChecked()
+        window.patient_panel.mode_toggle_button.click()
+        assert window.patient_panel.mode_toggle_button.text() == "Tasks"
         assert window.patient_panel.status_filter.isHidden()
         assert window.workspace.tabs.indexOf(window.workspace.patient_summary) == -1
-        assert window.workspace.tabs.tabText(0) == "[Charting]"
+        assert [
+            window.workspace.tabs.tabText(index) for index in range(window.workspace.tabs.count())
+        ] == [
+            "[Chart]",
+            "[SOAP]",
+            "Sandbox",
+            "Problems",
+            "Diagnostics",
+            "Devices",
+            "Tasks",
+        ]
+        assert window.workspace.tabs.tabToolTip(0).endswith("(Ctrl+1)")
+        numeric_shortcuts = [
+            shortcut.key().toString()
+            for shortcut in window.workspace._tab_shortcuts
+            if shortcut.key().toString().startswith("Ctrl+")
+            and shortcut.key().toString()[-1:].isdigit()
+        ]
+        assert numeric_shortcuts == [
+            "Ctrl+1",
+            "Ctrl+2",
+            "Ctrl+3",
+            "Ctrl+4",
+            "Ctrl+5",
+            "Ctrl+6",
+            "Ctrl+7",
+            "Ctrl+9",
+        ]
+        window.workspace._tab_shortcuts[2].activated.emit()
+        assert window.workspace.tabs.currentIndex() == 2
+        window.workspace._tab_shortcuts[7].activated.emit()
+        assert window.workspace.tabs.currentIndex() == window.workspace.tabs.count() - 1
         soap_index = window.workspace.tabs.indexOf(window.workspace.soap)
         assert window.workspace.tabs.tabText(soap_index) == "[SOAP]"
         assert window.workspace.previous_button.text() == "<"
         assert window.workspace.next_button.text() == ">"
         assert window.workspace.patient_summary.task_board_button.text() == "Task Board"
         assert window.workspace.patient_summary.save_now_button.text() == "Save Now"
-        button_texts = {
-            button.text() for button in window.workspace.findChildren(QPushButton)
-        }
+        assert window.patient_panel.care_mode_button.text() == "Mode"
+        assert not hasattr(window.patient_panel, "backup_button")
+        assert not hasattr(window.patient_panel, "popup_button")
+        button_texts = {button.text() for button in window.workspace.findChildren(QPushButton)}
         assert "Refresh SOAP from AM Charting" not in button_texts
         assert "Refresh selected mapping" not in button_texts
         assert "Save and sync recognized fields" not in button_texts
         assert window.workspace.tabs.indexOf(window.workspace.instrumentation) == -1
         assert window.workspace.charting.instrumentation is window.workspace.instrumentation
+        for panel in (window.workspace.tasks, window.patient_panel.sidebar_tasks):
+            assert all(
+                toggle.isHidden()
+                for toggle in (
+                    *panel.category_toggles.values(),
+                    *panel.hide_completed_by_category.values(),
+                )
+            )
+        assert "Diagnostic tests" in group_titles
+        assert "Devices/lines" not in group_titles
+        first_tab = window.workspace.tabs.currentIndex()
+        window.workspace.move_tab(1)
+        assert (
+            window.workspace.tabs.currentIndex() == (first_tab + 1) % window.workspace.tabs.count()
+        )
         assert window._toolbar.isHidden()
         assert window.menuBar().isHidden()
     finally:
@@ -127,6 +181,8 @@ def test_sidebar_can_be_collapsed_and_reopened_from_persistent_toggle(tmp_path: 
         runtime.application.processEvents()
         window.patient_panel.show_tasks_mode()
         original_width = window._splitter.sizes()[0]
+        available_width = window._splitter.width() - window.sidebar_toggle_rail.width()
+        assert original_width <= round(available_width * 0.25) + 20
         assert window.sidebar_toggle_button.width() <= 16
         assert window.sidebar_toggle_button.height() <= 16
         assert window.sidebar_toggle_button.parentWidget() is window.sidebar_toggle_rail
@@ -157,6 +213,9 @@ def test_running_problem_projection_and_patient_search_window(tmp_path: Path) ->
         first = runtime.controller.services.patients.create(name="Bella", species="Canine")
         runtime.controller.services.patients.create(name="Milo", species="Feline")
         assert runtime.controller.select_patient(first.id)
+        patient_row = runtime.window.patient_panel._row(first)
+        assert "active" not in patient_row.secondary.casefold()
+        assert first.acuity.value not in patient_row.secondary.casefold()
         assert runtime.controller.add_problem("Aspiration pneumonia") is not None
         assert "Aspiration pneumonia" in (
             runtime.window.workspace.patient_summary.running_problems.toPlainText()
@@ -174,6 +233,7 @@ def test_running_problem_projection_and_patient_search_window(tmp_path: Path) ->
         dialog = runtime.window._patient_search_dialog
         assert dialog is not None
         dialog.search.setText("Milo")
+        assert wait_for(lambda: dialog.model.rowCount() == 1)
         assert dialog.model.rowCount() == 1
         dialog._activate()
         assert runtime.controller.selected_patient() is not None

@@ -42,6 +42,7 @@ class SOAPDocument:
     status: DocumentStatus = DocumentStatus.DRAFT
     amends_document_id: UUID | None = None
     finalized_at: datetime | None = None
+    emr_uploaded: bool = False
     id: UUID = field(default_factory=uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -54,6 +55,8 @@ class SOAPDocument:
         self.document_type = require_enum(self.document_type, SOAPDocumentType, "document_type")
         self.update_type = require_enum(self.update_type, SOAPUpdateType, "update_type")
         self.status = require_enum(self.status, DocumentStatus, "status")
+        if not isinstance(self.emr_uploaded, bool):
+            raise DomainValidationError("emr_uploaded must be a boolean.")
         if self.amends_document_id is not None:
             self.amends_document_id = require_uuid(self.amends_document_id, "amends_document_id")
         for problem_id in self.problem_ids:
@@ -113,6 +116,13 @@ class SOAPDocument:
         self.problem_ids = problem_ids
         self.updated_at = datetime.now(UTC)
 
+    def set_emr_uploaded(self, uploaded: bool) -> None:
+        """Record the explicit EMR handoff state for this document."""
+        if not isinstance(uploaded, bool):
+            raise DomainValidationError("uploaded must be a boolean.")
+        self.emr_uploaded = uploaded
+        self.updated_at = datetime.now(UTC)
+
     def finalize(self, finalized_at: datetime | None = None) -> None:
         """Make this document immutable for audit-safe clinical history."""
         self._ensure_editable()
@@ -145,6 +155,7 @@ class SOAPDocument:
             markdown_text=self.markdown_text,
             problem_ids=self.problem_ids,
             amends_document_id=self.id,
+            emr_uploaded=self.emr_uploaded,
         )
 
     def _ensure_editable(self) -> None:

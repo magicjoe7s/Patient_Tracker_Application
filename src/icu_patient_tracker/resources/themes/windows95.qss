@@ -1,0 +1,102 @@
+/* Classic Windows: silver surfaces, square bevels, navy selection and teal desktop. */
+QWidget {
+    background-color: #c0c0c0;
+    color: #000000;
+    /* Use the Unicode TrueType font; legacy MS Sans Serif misrenders subscripts. */
+    font-family: "Microsoft Sans Serif", "Tahoma", sans-serif;
+    font-size: 10pt;
+    border-radius: 0px;
+}
+QMainWindow, #centralWorkspace { background-color: #008080; }
+QMenuBar, QMenu, QToolBar, QStatusBar { background-color: #c0c0c0; color: #000000; }
+QMenu { border: 2px outset #ffffff; }
+QMenuBar::item:selected, QMenu::item:selected {
+    background-color: #000080; color: #ffffff;
+}
+QLineEdit, QPlainTextEdit, QTextEdit, QListView, QTreeView, QComboBox,
+QSpinBox, QDoubleSpinBox {
+    background-color: #ffffff;
+    color: #000000;
+    border: 2px solid;
+    border-top-color: #808080;
+    border-left-color: #808080;
+    border-right-color: #ffffff;
+    border-bottom-color: #ffffff;
+    selection-background-color: #000080;
+    selection-color: #ffffff;
+}
+QTreeView { alternate-background-color: #eeeeee; }
+QLineEdit, QPlainTextEdit, QTextEdit { padding: 2px; }
+QComboBox { min-height: 20px; padding: 1px 4px; }
+QListView::item:selected, QTreeView::item:selected {
+    background-color: #000080; color: #ffffff;
+}
+/* Task selections retain readable black text on a darker silver surface. */
+QListView#taskBoardList, QListView#taskList {
+    selection-background-color: #a8a8a8;
+    selection-color: #000000;
+}
+QListView#taskBoardList::item:selected, QListView#taskList::item:selected {
+    background-color: #a8a8a8; color: #000000;
+}
+QPushButton, QToolButton {
+    background-color: #c0c0c0;
+    color: #000000;
+    min-height: 24px;
+    padding: 2px 8px;
+    border: 2px solid;
+    border-top-color: #ffffff;
+    border-left-color: #ffffff;
+    border-right-color: #404040;
+    border-bottom-color: #404040;
+}
+QPushButton:pressed, QToolButton:pressed {
+    border-top-color: #404040; border-left-color: #404040;
+    border-right-color: #ffffff; border-bottom-color: #ffffff;
+    padding: 3px 7px 1px 9px;
+}
+QPushButton:default { border-color: #000000; }
+QPushButton:focus { outline: 1px dotted #000000; }
+QWidget:disabled { color: #808080; }
+QTabWidget::pane {
+    background-color: #c0c0c0;
+    border: 2px outset #ffffff;
+}
+QTabWidget::tab-bar { left: 4px; }
+QTabBar::tab {
+    min-width: 72px; padding: 5px 10px;
+    margin-right: 2px;
+    background-color: #c0c0c0; color: #000000;
+    border: 2px outset #ffffff; border-bottom: none;
+    font-weight: bold;
+}
+QTabBar::tab:selected { background-color: #dfdfdf; }
+/* Tab overflow buttons are small controls, not full-sized toolbar buttons. */
+QTabBar QToolButton { min-height: 0; padding: 0; }
+/* Keep the title and inner bevel clear even in panels with 4px layout margins.
+   Font-relative title space also follows the system's display scaling. */
+QGroupBox {
+    border: 2px groove #ffffff;
+    margin-top: 1.2em;
+    padding: 4px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 8px;
+    padding: 0 4px;
+    background-color: #c0c0c0;
+}
+QHeaderView::section { background-color: #c0c0c0; border: 2px outset #ffffff; padding: 3px; }
+QScrollBar { background-color: #dfdfdf; }
+QScrollBar::handle { background-color: #c0c0c0; border: 2px outset #ffffff; }
+QScrollBar::handle:vertical { min-height: 20px; }
+QScrollBar::handle:horizontal { min-width: 20px; }
+QSplitter::handle { background-color: #c0c0c0; }
+QStatusBar::item { border: none; }
+QToolTip { background-color: #ffffe1; color: #000000; border: 1px solid #000000; }
+#patientHeader, #popupPatientHeader {
+    background-color: #000080; color: #ffffff;
+    font-size: 17pt; font-weight: bold; padding: 3px;
+}
+#patientNameEditor { font-size: 15pt; font-weight: bold; }

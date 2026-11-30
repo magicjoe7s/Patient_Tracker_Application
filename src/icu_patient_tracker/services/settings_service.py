@@ -52,5 +52,7 @@ class SettingsService:
             raise SettingsValidationError("Autosave timing must not be negative.")
         if "\n" in config.soap_daytime_resident:
             raise SettingsValidationError("SOAP daytime resident must be single-line text.")
+        if "\n" in config.er_signature:
+            raise SettingsValidationError("ER note signature must be single-line text.")
         if not isinstance(config.minimize_after_copy, bool):
             raise SettingsValidationError("Minimize after copy must be a boolean.")

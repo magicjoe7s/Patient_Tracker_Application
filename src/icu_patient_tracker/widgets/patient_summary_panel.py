@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -30,7 +31,6 @@ class PatientSummaryPanel(QWidget):
 
     task_board_requested = Signal()
     save_now_requested = Signal()
-    mapping_refresh_requested = Signal()
 
     def __init__(self, controller: PresentationController) -> None:
         super().__init__()
@@ -48,20 +48,23 @@ class PatientSummaryPanel(QWidget):
             self.acuity.addItem(label, acuity)
         self.code_status = QComboBox()
         for code_status in (
+            CodeStatus.UNKNOWN,
             CodeStatus.FULL_CODE,
             CodeStatus.DO_NOT_RESUSCITATE,
             CodeStatus.DVM_DISCRETION,
             CodeStatus.DNR_ASSIST,
+            CodeStatus.LIMITED,
         ):
             self.code_status.addItem(self._code_status_label(code_status), code_status)
         self.one_line_summary = QPlainTextEdit()
         self.one_line_summary.setPlaceholderText("Patient-level one-line summary")
         self.running_problems = QPlainTextEdit()
+        self.problem_editors = [self.running_problems]
         self.running_problems.setObjectName("runningProblemList")
         self.running_problems.setAccessibleName("Running problem list")
         self.running_problems.setReadOnly(False)
         self.running_problems.setPlaceholderText(
-            "1. Problem title\n   • Supporting detail\n2. Next problem"
+            "• Problem title\n   • Supporting detail\n• Next problem"
         )
         self.name.setObjectName("patientNameEditor")
         self.name.setAccessibleName("Patient name")
@@ -71,11 +74,13 @@ class PatientSummaryPanel(QWidget):
         self.name.hide()
         self.copy_name_button = QPushButton("Copy Name")
         self.copy_mrn_button = QPushButton("Copy MRN")
+        self.edit_mrn_button = QPushButton("Edit MRN")
         self.task_board_button = QPushButton("Task Board")
         self.save_now_button = QPushButton("Save Now")
         self.save_now_button.hide()
         identity.addWidget(self.copy_name_button)
         identity.addWidget(self.copy_mrn_button)
+        identity.addWidget(self.edit_mrn_button)
         identity.addWidget(self.task_board_button)
         form = QGridLayout()
         form.addWidget(QLabel("Code status:"), 0, 0)
@@ -83,7 +88,15 @@ class PatientSummaryPanel(QWidget):
         form.addWidget(QLabel("Patient acuity:"), 0, 2)
         form.addWidget(self.acuity, 0, 3)
         form.addWidget(QLabel("One Liner:"), 1, 0, 1, 2)
-        form.addWidget(QLabel("Running Problem List:"), 1, 2, 1, 2)
+        problem_header = QHBoxLayout()
+        problem_header.addWidget(QLabel("Running Problem List:"))
+        self.problem_review_status = QLabel()
+        self.problem_review_status.setWordWrap(True)
+        self.problem_review_button = QPushButton("Review problems")
+        self.problem_review_button.hide()
+        problem_header.addWidget(self.problem_review_status, 1)
+        problem_header.addWidget(self.problem_review_button)
+        form.addLayout(problem_header, 1, 2, 1, 2)
         form.addWidget(self.one_line_summary, 2, 0, 1, 2)
         form.addWidget(self.running_problems, 2, 2, 1, 2)
         self.save_button = QPushButton("Save Patient Summary")
@@ -95,7 +108,8 @@ class PatientSummaryPanel(QWidget):
         layout.addWidget(self.save_button)
         self.save_button.clicked.connect(self.save)
         self.copy_name_button.clicked.connect(self._copy_name)
-        self.copy_mrn_button.clicked.connect(self._copy_mrn)
+        self.copy_mrn_button.clicked.connect(self.copy_mrn)
+        self.edit_mrn_button.clicked.connect(self._edit_mrn)
         self.task_board_button.clicked.connect(self.task_board_requested)
         self.save_now_button.clicked.connect(self._request_save_now)
         for editor in (self.name,):
@@ -135,7 +149,7 @@ class PatientSummaryPanel(QWidget):
             set_plain_text_safely(
                 self.one_line_summary, patient.one_line_summary, force=replace_focused
             )
-            self.refresh_running_problems(force=True)
+            self.refresh_running_problems(force=replace_focused)
         for control in controls:
             control.blockSignals(False)
         self._loaded_generation = self._controller.context.generation
@@ -144,7 +158,9 @@ class PatientSummaryPanel(QWidget):
 
     def refresh_running_problems(self, *, force: bool = False) -> None:
         """Project the selected day's ordered problems without editing their ownership."""
-        if self._problem_draft_dirty and not force:
+        if not force and (
+            self._problem_draft_dirty or any(editor.hasFocus() for editor in self.problem_editors)
+        ):
             return
         context = self._controller.context
         if context.patient_id is None or context.hospital_day_id is None:
@@ -166,17 +182,18 @@ class PatientSummaryPanel(QWidget):
             return False
         self._problem_draft_dirty = False
         self._base_problem_values = {"titles": draft_text}
+        self._controller.editor_saved("problem-list")
         # Replacing QPlainTextEdit content resets its cursor and selection. Autosave can
         # reach this path while the clinician is still typing, so retain the exact draft
         # until focus leaves the editor. Explicit button saves may still normalize the
         # projection because clicking the button moves focus away first.
-        if not self.running_problems.hasFocus():
+        if not any(editor.hasFocus() for editor in self.problem_editors):
             self.refresh_running_problems(force=True)
         return True
 
     def _set_problem_text(self, value: str) -> None:
         self.running_problems.blockSignals(True)
-        set_plain_text_safely(self.running_problems, value)
+        set_plain_text_safely(self.running_problems, value, force=True)
         self.running_problems.blockSignals(False)
         self._problem_draft_dirty = False
         self._base_problem_values = {"titles": value}
@@ -188,7 +205,13 @@ class PatientSummaryPanel(QWidget):
             self._save_problem_pending,
             base_values=self._base_problem_values,
             draft_values=self.problem_recovery_values,
+            save_draft=self._save_problem_draft,
         )
+
+    def _save_problem_draft(self, values: dict[str, str]) -> None:
+        entries = parse_problem_list(values.get("titles", ""))
+        if self._controller.replace_problem_entries(entries) is None:
+            raise RuntimeError("Running problem list could not be saved.")
 
     def _request_save_now(self) -> None:
         if self.apply_problem_list():
@@ -204,7 +227,19 @@ class PatientSummaryPanel(QWidget):
         if not self.apply_problem_list():
             raise RuntimeError("Running problem list could not be saved.")
 
-    def _copy_mrn(self) -> None:
+    def _edit_mrn(self) -> None:
+        if not self._controller.flush_pending():
+            return
+        patient = self._controller.selected_patient()
+        if patient is None:
+            return
+        value, accepted = QInputDialog.getText(
+            self, "Edit MRN", "Patient MRN (leave blank if unknown):", text=patient.mrn or ""
+        )
+        if accepted:
+            self._controller.update_patient_mrn(patient.id, value.strip() or None)
+
+    def copy_mrn(self) -> None:
         if self._controller.copy_mrn():
             self.window().showMinimized()
 
@@ -247,16 +282,62 @@ class PatientSummaryPanel(QWidget):
             is not None
         )
         if saved:
-            self.mapping_refresh_requested.emit()
+            self._base_recovery_values = self.recovery_values()
+            self._controller.editor_saved("patient-summary")
         return saved
 
     def _mark_dirty(self) -> None:
+        base_values = dict(self._base_recovery_values)
+
+        def save_draft(values: dict[str, str]) -> None:
+            self._save_summary_draft(values, base_values)
+
         self._controller.mark_editor_dirty(
             "patient-summary",
             self._save_pending,
             base_values=self._base_recovery_values,
             draft_values=self.recovery_values,
+            save_draft=save_draft,
         )
+
+    def _save_summary_draft(
+        self, values: dict[str, str], base_values: dict[str, str]
+    ) -> None:
+        patient_id = self._controller.context.patient_id
+        patient = self._controller.selected_patient()
+        if patient_id is None or patient is None or patient.id != patient_id:
+            raise RuntimeError("Patient summary context changed before save.")
+        day = self._controller.selected_day()
+        try:
+            draft_acuity = Acuity(values["acuity"])
+            draft_code_status = CodeStatus(values["code_status"])
+        except (KeyError, ValueError) as error:
+            raise RuntimeError("Patient summary contains an invalid choice.") from error
+        acuity = (
+            draft_acuity
+            if values.get("acuity") != base_values.get("acuity")
+            else (day.acuity if day is not None else patient.acuity)
+        )
+        code_status = (
+            draft_code_status
+            if values.get("code_status") != base_values.get("code_status")
+            else patient.code_status
+        )
+
+        def merged_text(key: str, current: str) -> str:
+            return values.get(key, current) if values.get(key) != base_values.get(key) else current
+
+        if self._controller.update_patient_profile(
+            patient_id,
+            name=merged_text("name", patient.name).strip(),
+            species=merged_text("species", patient.species).strip(),
+            mrn=patient.mrn,
+            acuity=acuity,
+            code_status=code_status,
+            blood_type=patient.blood_type,
+            one_line_summary=merged_text("one_line_summary", patient.one_line_summary),
+        ) is None:
+            raise RuntimeError("Patient summary editor could not be saved.")
 
     def recovery_values(self) -> dict[str, str]:
         return {

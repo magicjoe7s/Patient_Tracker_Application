@@ -22,11 +22,15 @@ class AutosaveCoordinator:
         self._publisher = publisher or NullEventPublisher()
 
     def mark_dirty(self) -> None:
-        self._controller.mark_dirty()
-        self._publisher.publish(PersistenceLifecycleEvent("autosave", "scheduled"))
+        if self._controller.mark_dirty():
+            self._publisher.publish(PersistenceLifecycleEvent("autosave", "scheduled"))
 
     def poll(self) -> bool:
         return self._save(self._controller.poll)
+
+    def is_due(self) -> bool:
+        """Avoid creating a worker thread until persistence is actually due."""
+        return self._controller.is_due()
 
     def save_now(self) -> bool:
         return self._save(self._controller.save_now)

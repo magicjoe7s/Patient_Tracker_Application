@@ -2,9 +2,12 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from icu_patient_tracker.domain.enums import ClinicalPriority, TaskBucket, TaskCategory
 from icu_patient_tracker.persistence.database import DatabaseManager
 from icu_patient_tracker.services.events import RecordingEventPublisher
+from icu_patient_tracker.services.general_task_service import GeneralTaskService
 from icu_patient_tracker.services.hospital_day_service import HospitalDayService
 from icu_patient_tracker.services.patient_service import PatientService
 from icu_patient_tracker.services.reminder_service import ReminderService
@@ -132,27 +135,60 @@ def test_hourly_digest_excludes_future_shown_snoozed_and_completed_items(
     assert digest.open_diagnostic_count == 1
 
 
-def test_hourly_digest_lists_open_work_and_limits_housekeeping_to_local_9_pm(
+@pytest.mark.parametrize("hour", [8, 9, 10, 20, 21, 22])
+def test_hourly_digest_replaces_clinical_work_with_housekeeping_at_local_nine(
     database_manager: DatabaseManager,
+    hour: int,
 ) -> None:
-    local_zone = datetime.now().astimezone().tzinfo
-    assert local_zone is not None
-    clock = [datetime(2026, 7, 20, 20, tzinfo=local_zone)]
+    local_time = datetime(2026, 7, 20, tzinfo=UTC).astimezone().replace(hour=hour)
+    clock = [local_time.astimezone(UTC)]
     patients, _days, tasks, reminders = _services(database_manager, clock)
     patient = patients.create(name="Nori", species="Canine")
     day = patient.hospital_days[0]
-    tasks.create(patient.id, day.id, title="Recheck perfusion")
+    clinical = tasks.create(
+        patient.id, day.id, title="Recheck perfusion", priority=ClinicalPriority.URGENT
+    )
+    reminders.add_absolute(
+        patient.id, clinical.id, trigger_at=clock[0], message="Recheck"
+    )
+    tasks.create(patient.id, day.id, title="CBC", category=TaskCategory.DIAGNOSTIC)
     tasks.create(
         patient.id,
         day.id,
         title="Round off patient",
         category=TaskCategory.HOUSEKEEPING,
     )
+    completed = tasks.create(
+        patient.id, day.id, title="Already done", category=TaskCategory.HOUSEKEEPING
+    )
+    GeneralTaskService(database_manager.unit_of_work).complete(completed.id, at=clock[0])
 
     digest = reminders.hourly_digest()
-    assert [entry.title for entry in digest.open_todos] == ["Recheck perfusion"]
-    assert digest.housekeeping == ()
+    assert digest.is_housekeeping is (hour in {9, 21})
+    if digest.is_housekeeping:
+        assert [entry.title for entry in digest.housekeeping] == ["Round off patient"]
+        assert digest.housekeeping[0].patient_name == "General"
+        assert digest.open_todos == digest.due == digest.urgent == ()
+        assert digest.pending_diagnostics == digest.follow_up == ()
+        assert digest.open_todo_count == digest.open_diagnostic_count == 0
+        # Individually scheduled clinical reminders still remain actionable.
+        assert len(reminders.due()) == 1
+    else:
+        assert [entry.title for entry in digest.open_todos] == ["Recheck perfusion"]
+        assert [entry.title for entry in digest.pending_diagnostics] == ["CBC"]
+        assert digest.housekeeping == ()
 
-    clock[0] = clock[0].replace(hour=21)
+
+def test_empty_housekeeping_digest_ignores_pending_clinical_work(
+    database_manager: DatabaseManager,
+) -> None:
+    local_time = datetime(2026, 7, 20, tzinfo=UTC).astimezone().replace(hour=9)
+    clock = [local_time.astimezone(UTC)]
+    patients, _days, tasks, reminders = _services(database_manager, clock)
+    patient = patients.create(name="Nori", species="Canine")
+    tasks.create(patient.id, patient.hospital_days[0].id, title="Clinical task")
+
     digest = reminders.hourly_digest()
-    assert [entry.title for entry in digest.housekeeping] == ["Round off patient"]
+
+    assert digest.is_housekeeping
+    assert not digest.has_content

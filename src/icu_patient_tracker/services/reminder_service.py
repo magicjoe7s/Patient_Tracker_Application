@@ -17,6 +17,7 @@ from icu_patient_tracker.domain.enums import (
     TaskStatus,
 )
 from icu_patient_tracker.domain.exceptions import DomainError
+from icu_patient_tracker.domain.general_task import GENERAL_ID, GENERAL_LABEL
 from icu_patient_tracker.domain.hospital_day import HospitalDay
 from icu_patient_tracker.domain.patient import Patient
 from icu_patient_tracker.domain.reminder import Reminder
@@ -30,6 +31,8 @@ _TERMINAL_TASK_STATUSES = {TaskStatus.COMPLETED, TaskStatus.CANCELLED}
 _ACTIONABLE_REMINDER_STATUSES = {ReminderStatus.PENDING, ReminderStatus.SNOOZED}
 _TIMED_REMINDER_CATEGORIES = {TaskCategory.CLINICAL, TaskCategory.POCUS}
 _INACTIVE_PATIENT_STATUSES = {AdmissionStatus.ARCHIVED, AdmissionStatus.DECEASED}
+# Local wall-clock hours at which the hourly digest becomes the housekeeping popup.
+HOUSEKEEPING_HOURS = frozenset({9, 21})
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,17 +61,22 @@ class HourlyDigest:
     open_diagnostic_count: int
     open_todos: tuple[DigestEntry, ...] = ()
     housekeeping: tuple[DigestEntry, ...] = ()
+    is_housekeeping: bool = False
 
     @property
     def has_content(self) -> bool:
-        """Return whether the digest contains any actionable work."""
+        """Return whether the digest lists any task or diagnostic to act on.
+
+        Uses the listed entries rather than the open counts: the counts include
+        work on non-admitted patients that the popup never shows, which used to
+        produce an empty hourly popup.
+        """
         return bool(
             self.due
             or self.pending_diagnostics
             or self.follow_up
             or self.urgent
-            or self.open_todo_count
-            or self.open_diagnostic_count
+            or self.open_todos
             or self.housekeeping
         )
 
@@ -150,7 +158,7 @@ class ReminderService(ServiceBase):
         """Return due reminders only for each lineage's newest task occurrence."""
         now = self._now()
         with self._unit_of_work_factory() as unit_of_work:
-            patients = unit_of_work.patients.list()
+            patients = unit_of_work.patients.list(reminder_due_before=now)
         due = [
             task.reminder
             for patient, _day, task in self._authoritative_occurrences(patients)
@@ -204,15 +212,30 @@ class ReminderService(ServiceBase):
     def hourly_digest(self) -> HourlyDigest:
         """Calculate an in-app hourly digest without relying on a Qt timer."""
         now = self._now()
+        is_housekeeping = now.astimezone().hour in HOUSEKEEPING_HOURS
         with self._unit_of_work_factory() as unit_of_work:
             patients = unit_of_work.patients.list()
+            general = unit_of_work.general_tasks.list() if is_housekeeping else ()
 
         due: list[DigestEntry] = []
         diagnostics: list[DigestEntry] = []
         follow_up: list[DigestEntry] = []
         urgent: list[DigestEntry] = []
         open_todos: list[DigestEntry] = []
-        housekeeping: list[DigestEntry] = []
+        # Housekeeping is the General pile, a hand-off list that belongs to no patient.
+        housekeeping = [
+            DigestEntry(
+                GENERAL_ID,
+                GENERAL_LABEL,
+                0,
+                task.id,
+                task.title,
+                TaskCategory.HOUSEKEEPING,
+                task.priority,
+            )
+            for task in general
+            if task.status not in _TERMINAL_TASK_STATUSES
+        ]
         open_todo_count = 0
         open_diagnostic_count = 0
         for patient, day, task in self._authoritative_occurrences(patients):
@@ -220,17 +243,13 @@ class ReminderService(ServiceBase):
                 continue
             if task.status in _TERMINAL_TASK_STATUSES:
                 continue
+            if is_housekeeping or task.category is TaskCategory.HOUSEKEEPING:
+                continue
             entry = self._digest_entry(patient, day, task)
             if task.category in _TIMED_REMINDER_CATEGORIES:
                 open_todo_count += 1
                 if patient.admission_status is AdmissionStatus.ADMITTED:
                     open_todos.append(entry)
-            if (
-                now.astimezone().hour == 21
-                and task.category is TaskCategory.HOUSEKEEPING
-                and patient.admission_status is AdmissionStatus.ADMITTED
-            ):
-                housekeeping.append(entry)
             if task.category is TaskCategory.DIAGNOSTIC:
                 open_diagnostic_count += 1
                 if task.bucket is TaskBucket.FOLLOW_UP:
@@ -265,6 +284,7 @@ class ReminderService(ServiceBase):
             open_diagnostic_count=open_diagnostic_count,
             open_todos=tuple(sorted(open_todos, key=sort_key)),
             housekeeping=tuple(sorted(housekeeping, key=sort_key)),
+            is_housekeeping=is_housekeeping,
         )
 
     def snooze(self, patient_id: UUID, reminder_id: UUID, until: datetime) -> Reminder:

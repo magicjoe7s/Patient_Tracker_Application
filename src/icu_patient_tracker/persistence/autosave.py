@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -48,61 +49,90 @@ class AutosaveController:
         self._deadline: float | None = None
         self._last_error: AutosaveError | None = None
         self._logger = logging.getLogger(__name__)
+        self._condition = threading.Condition()
+        self._generation = 0
+        self._saving = False
         self.is_dirty = False
         self.is_paused = False
 
     @property
     def deadline(self) -> float | None:
         """Return the current monotonic deadline for scheduler integration."""
-        return self._deadline
+        with self._condition:
+            return self._deadline
 
     @property
     def last_error(self) -> AutosaveError | None:
         """Return the most recent visible failure until a save succeeds."""
-        return self._last_error
+        with self._condition:
+            return self._last_error
 
-    def mark_dirty(self) -> None:
-        """Mark unsaved state and reset the debounce deadline."""
-        self.is_dirty = True
-        if not self.is_paused:
-            self._deadline = self._clock.monotonic() + self._debounce_seconds
+    def is_due(self) -> bool:
+        """Report whether a worker should be started for pending persistence."""
+        with self._condition:
+            return bool(
+                self.is_dirty
+                and not self.is_paused
+                and not self._saving
+                and self._deadline is not None
+                and self._clock.monotonic() >= self._deadline
+            )
+
+    def mark_dirty(self) -> bool:
+        """Mark unsaved state and report whether this begins a dirty period."""
+        with self._condition:
+            newly_dirty = not self.is_dirty
+            self._generation += 1
+            self.is_dirty = True
+            if not self.is_paused:
+                self._deadline = self._clock.monotonic() + self._debounce_seconds
+            return newly_dirty
 
     def poll(self) -> bool:
         """Flush once when due; return whether a save occurred."""
-        if (
-            not self.is_dirty
-            or self.is_paused
-            or self._deadline is None
-            or self._clock.monotonic() < self._deadline
-        ):
+        if not self.is_due():
             return False
         return self.save_now()
 
     def save_now(self) -> bool:
         """Explicitly flush dirty state through the caller's transactional operation."""
-        if not self.is_dirty:
-            return False
+        with self._condition:
+            while self._saving:
+                self._condition.wait()
+            if not self.is_dirty:
+                return False
+            self._saving = True
+            generation = self._generation
         try:
             self._save_operation()
         except Exception as error:
             autosave_error = AutosaveError("Autosave failed; unsaved state was retained.")
-            self._last_error = autosave_error
-            self.is_paused = True
-            self._deadline = None
+            with self._condition:
+                self._last_error = autosave_error
+                self.is_paused = True
+                self._deadline = None
+                self._saving = False
+                self._condition.notify_all()
             self._logger.exception("Autosave failed and automatic retries were paused")
             raise autosave_error from error
-        self.is_dirty = False
-        self.is_paused = False
-        self._deadline = None
-        self._last_error = None
+        with self._condition:
+            unchanged = generation == self._generation
+            self.is_dirty = not unchanged
+            self.is_paused = False
+            if unchanged:
+                self._deadline = None
+            self._last_error = None
+            self._saving = False
+            self._condition.notify_all()
         return True
 
     def schedule_retry(self) -> None:
         """Resume a failed dirty save after an explicit recovery decision."""
-        if not self.is_dirty:
-            return
-        self.is_paused = False
-        self._deadline = self._clock.monotonic() + self._retry_seconds
+        with self._condition:
+            if not self.is_dirty:
+                return
+            self.is_paused = False
+            self._deadline = self._clock.monotonic() + self._retry_seconds
 
     def shutdown(self) -> bool:
         """Synchronously flush pending work or expose the failure to the caller."""

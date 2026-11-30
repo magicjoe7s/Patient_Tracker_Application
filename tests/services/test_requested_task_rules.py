@@ -21,13 +21,7 @@ def test_sandbox_tasks_default_to_no_carry_and_sync_the_source_check(
     sandbox = SandboxService(factory, now=lambda: NOW)
     tasks = TaskService(factory)
     sandbox.save(patient.id, day.id, "- [ ] Recheck PCV")
-    preview = sandbox.preview(patient.id, day.id)
-    created = sandbox.extract(
-        patient.id,
-        day.id,
-        expected_sandbox_text=preview.sandbox_text,
-        line_numbers=(1,),
-    )[0]
+    created = tasks.list_for_day(patient.id, day.id)[0]
 
     assert created.carry_forward is False
     tasks.complete_from(patient.id, created.id)

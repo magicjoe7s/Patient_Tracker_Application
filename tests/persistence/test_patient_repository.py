@@ -3,6 +3,7 @@
 import pytest
 
 from icu_patient_tracker.domain.enums import (
+    Acuity,
     AdmissionStatus,
     DeviceStatus,
     DocumentStatus,
@@ -88,6 +89,26 @@ def test_duplicate_missing_list_and_delete_behavior(database_manager: DatabaseMa
         unit_of_work.patients.delete(patient.id)
     with pytest.raises(RecordNotFoundError), database_manager.unit_of_work() as unit_of_work:
         unit_of_work.patients.get(patient.id)
+
+
+def test_list_overviews_filters_without_losing_latest_day_acuity(
+    database_manager: DatabaseManager,
+) -> None:
+    active = make_representative_patient("ACTIVE")
+    active.hospital_days[-1].update_clinical_content(acuity=Acuity.CRITICAL)
+    home = make_representative_patient("HOME")
+    home.change_admission_status(AdmissionStatus.DISCHARGED)
+    with database_manager.unit_of_work() as unit_of_work:
+        unit_of_work.patients.add(active)
+        unit_of_work.patients.add(home)
+
+    with database_manager.unit_of_work() as unit_of_work:
+        overviews = unit_of_work.patients.list_overviews(status=AdmissionStatus.ADMITTED)
+
+    assert len(overviews) == 1
+    assert overviews[0].id == active.id
+    assert overviews[0].mrn == "ACTIVE"
+    assert overviews[0].acuity is Acuity.CRITICAL
 
 
 def test_optional_mrn_is_unique_and_supports_secondary_lookup(

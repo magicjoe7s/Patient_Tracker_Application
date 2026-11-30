@@ -28,6 +28,18 @@ class ClinicalSyncService:
             unit.sync.update_state(status="offline", workspace_id=workspace_id)
             unit.clinical_sync.seed()
 
+    def identity(self) -> tuple[UUID, UUID] | None:
+        """Return an existing local device/workspace binding for legacy migration."""
+        with self.factory() as unit:
+            state = unit.sync.state()
+            if state is None or state.workspace_id is None:
+                return None
+            return state.device_id, state.workspace_id
+
+    def has_clinical_data(self) -> bool:
+        with self.factory() as unit:
+            return bool(unit.patients.list())
+
     def prepare(self, device_id: UUID) -> tuple[tuple[SyncOperation, ...], int]:
         with self.factory() as unit:
             state = unit.sync.state()
